@@ -140,6 +140,7 @@ normalize_build_config() {
     case "${BUILD_CFG[ksu_variant]}" in SukiSU|SukiSU-Ultra) BUILD_CFG[ksu_variant]=SukiSU-Nova ;; esac
     case "${BUILD_CFG[manager_mode]}" in match|latest|links) ;; *) BUILD_CFG[manager_mode]=links ;; esac
     if [ "${BUILD_CFG[ksu_variant]}" = None ]; then BUILD_CFG[manager_mode]=links; fi
+    case "${BUILD_CFG[use_kpm]}" in enabled*) BUILD_CFG[use_kpm]=enabled ;; *) BUILD_CFG[use_kpm]=disabled ;; esac
     if [[ ${BUILD_CFG[use_kpm]} != disabled* ]] && ! kpm_available; then
         log_warn "$(txt '所选内核未声明 KPM，已关闭旧配置中的 KPM' 'KPM is not supported by the selected source; disabling saved option')"
         BUILD_CFG[use_kpm]=disabled
@@ -853,15 +854,36 @@ extract_kernel_source_tarball() {
 _build_session() (
     local stage scratch="" run_dir="$1"
     stage=$(mktemp -d "$run_dir/work.XXXXXXXX") || return 1
+    local build_events="$stage/events.tsv"
+    BUILD_CFG[started]=$(date +%s)
+    BUILD_CFG[phase]=preflight
+    BUILD_CFG[source]="${BUILD_CFG[kernel_source_tarball]:-${BUILD_CFG[kernel_source]}}"
+    touch "$stage/started" || return 1
     trap 'finish_build "$?" "$run_dir" "$stage" "$scratch"' EXIT
     if [[ -n ${BUILD_CFG[custom_version]} && ${BUILD_CFG[sub_level]} != X ]]; then
-        kernel_release_name "${BUILD_CFG[kernel_version]}.${BUILD_CFG[sub_level]}" "${BUILD_CFG[custom_version]}" >/dev/null || return 1
+        kernel_release_name "${BUILD_CFG[kernel_version]}.${BUILD_CFG[sub_level]}" "${BUILD_CFG[custom_version]}" >/dev/null || {
+            log_error "$(txt '请在菜单 0 重新设置内核名称' 'Correct the kernel name in menu 0')"
+            return 1
+        }
     fi
     if [ -n "${BUILD_CFG[kernel_source_tarball]:-}" ]; then
+        BUILD_CFG[phase]=extract
+        local archive="${BUILD_CFG[kernel_source_tarball]}" expected
+        if [ -f "$archive.sha256" ]; then
+            BUILD_CFG[source_check]=failed
+            read -r expected _ < "$archive.sha256" || return 1
+            if [[ ! $expected =~ ^[a-f0-9]{64}$ || $(sha256sum < "$archive" | cut -d' ' -f1) != "$expected" ]]; then
+                log_error "$(txt '源码包 SHA256 校验失败' 'Source archive SHA256 mismatch'): $archive"
+                return 1
+            fi
+            BUILD_CFG[source_check]=verified
+            BUILD_CFG[source_sha256]="$expected"
+        fi
         mkdir -p "$HOME/kernel-sources" || return 1
         scratch=$(mktemp -d "$HOME/kernel-sources/.gki-build.XXXXXXXX") || return 1
         extract_kernel_source_tarball "$scratch" || return 1
     fi
+    BUILD_CFG[phase]=source
     run_build "$stage"
 )
 

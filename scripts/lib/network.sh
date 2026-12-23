@@ -47,6 +47,9 @@ git_clone() (
         if GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=30 \
             timeout -k 10 20m git clone "$prefix$url" "$tmp/repo" "$@" 2>"$tmp/error"; then
             mv -T -- "$tmp/repo" "$target" || return 1
+            if [ -e "$target/.git" ]; then
+                build_event dependencies "${url##*/}" "$(git -C "$target" rev-parse HEAD 2>/dev/null || true)"
+            fi
             return 0
         else
             rc=$?
@@ -73,10 +76,11 @@ download_file() (
     case "$kind" in
         api) flags=(--max-time 30 --compressed) ;;
         part) flags=(--speed-limit 1024 --speed-time 30 --progress-bar) ;;
-        *) flags=(--max-time 180) ;;
+        *) flags=(--max-time 180 --speed-limit 1024 --speed-time 30) ;;
     esac
     for ((attempt=1; attempt<=6; attempt++)); do
         prefix=${routes[$(((attempt-1) % ${#routes[@]}))]}
+        if [ "$attempt" -gt 1 ]; then log_info "HTTP [$attempt/6] ${prefix:-GitHub}"; fi
         resume=()
         if [[ -n $digest && -s $tmp ]]; then resume=(-C -); fi
         rc=0

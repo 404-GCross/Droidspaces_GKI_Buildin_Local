@@ -84,8 +84,30 @@ choose_language() {
 # --- 日志函数 (输出到 stderr，避免被 $() 捕获) ---
 log_info()  { echo -e "${GREEN}[INFO]${NC}  $(date '+%H:%M:%S') $*" >&2; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $(date '+%H:%M:%S') $*" >&2; }
-log_error() { echo -e "${RED}[ERROR]${NC} $(date '+%H:%M:%S') $*" >&2; }
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $(date '+%H:%M:%S') $*" >&2
+    if [ -n "${build_events:-}" ] && [ -d "${build_events%/*}" ]; then
+        printf '%s\n' "$*" > "${build_events%/*}/last-error" || true
+    fi
+}
 log_step()  { echo -e "\n${CYAN}${BOLD}>>>${NC} ${BOLD}$*${NC}" >&2; }
+
+# 函数可能在子 shell 中运行，事件写入本次构建的临时文件。
+build_event() {
+    [ -n "${build_events:-}" ] || return 0
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$build_events"
+}
+
+run_feature() {
+    local feature="${1#apply_}"
+    BUILD_CFG[phase]="$feature"
+    if "$@"; then
+        build_event features "$feature" success
+    else
+        build_event features "$feature" failed
+        return 1
+    fi
+}
 # --- 显示横幅 ---
 show_banner() {
     echo -e "${CYAN}${BOLD}"

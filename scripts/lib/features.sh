@@ -69,6 +69,7 @@ apply_kernelsu() {
     origin=$(git -C "$src" remote get-url origin) || return 1
     origin="${origin%.git}"
     if [[ $variant = BakaSU && $origin == */ReSukiSU/ReSukiSU ]]; then origin="https://github.com/$repo"; fi
+    if [[ $variant = SukiSU-Nova && $origin == */SukiSU-Ultra/SukiSU-Ultra ]]; then origin="https://github.com/$repo"; fi
     if [[ $origin != */"$repo" || ! -e "$src/.git" || ( ! -s "$src/kernel/Kbuild" && ! -s "$src/kernel/Makefile" ) ]] ||
        [ "$(git -C "$src" branch --show-current)" != "$branch" ] ||
        [ "$(git -C "$src" rev-parse --is-shallow-repository)" != false ] ||
@@ -77,6 +78,9 @@ apply_kernelsu() {
         return 1
     fi
     version=$(ksu_source_version "$src" "$variant") || return 1
+    BUILD_CFG[ksu_commit]=$(git -C "$src" rev-parse HEAD) || return 1
+    BUILD_CFG[ksu_calculated]="$version"
+    build_event dependencies "${repo##*/}.git" "${BUILD_CFG[ksu_commit]}"
     if [ ! -e "$drivers/kernelsu" ]; then
         ln -srT "$src/kernel" "$drivers/kernelsu" || return 1
     fi
@@ -89,16 +93,21 @@ apply_kernelsu() {
 # 预检同时识别已应用的补丁；不接受 patch 自动反向或只成功部分 hunk。
 apply_checked_patch() {
     local file="$1" log="${run_dir:-}"; shift
-    [ -s "$file" ] || { log_error "$(txt '缺少补丁' 'Missing patch'): $file"; return 1; }
+    [ -s "$file" ] || { build_event patches "${file##*/}" missing; log_error "$(txt '缺少补丁' 'Missing patch'): $file"; return 1; }
     if patch --batch --forward --dry-run -p1 "$@" < "$file" >/dev/null 2>&1; then
-        patch --batch --forward --no-backup-if-mismatch -p1 "$@" < "$file" && return 0
+        if patch --batch --forward --no-backup-if-mismatch -p1 "$@" < "$file"; then
+            build_event patches "${file##*/}" applied
+            return 0
+        fi
     elif patch --force --reverse --dry-run -p1 "$@" < "$file" >/dev/null 2>&1; then
         log_info "$(txt '补丁已存在' 'Patch already applied'): ${file##*/}"
+        build_event patches "${file##*/}" already_applied
         return 0
     else
         patch --batch --forward --dry-run -p1 "$@" < "$file" || true
     fi
     log_error "$(txt '补丁冲突' 'Patch conflict'): ${file##*/}"
+    build_event patches "${file##*/}" conflict
     if [ -n "$log" ]; then
         mkdir -p "$log/patch-rejects" && cp "$file" "$log/patch-rejects/"
     fi
@@ -412,6 +421,7 @@ apply_erofs_lz4_margin() {
     local pattern='LZ4_DECOMPRESS_INPLACE_MARGIN\((inlen|inputsize|rq->inputsize)\)'
     if [ ! -f "$file" ]; then
         log_warn "$(txt "未找到 EROFS 解压器，跳过 LZ4 兼容修复" "EROFS decompressor not found; skipping LZ4 compatibility fix")"
+        build_event patches erofs_lz4_margin skipped
         return 0
     fi
     mapfile -t calls < <(grep -n '^[^#*/]*\bLZ4_DECOMPRESS_INPLACE_MARGIN(' "$file")
@@ -422,8 +432,9 @@ apply_erofs_lz4_margin() {
     margin="${BASH_REMATCH[0]}"
     size="${BASH_REMATCH[1]}"
     required="max_t(unsigned int, $margin, ($size >> 8) + 65)"
-    [[ ${calls[0]} == *"$required"* ]] && return 0
+    if [[ ${calls[0]} == *"$required"* ]]; then build_event patches erofs_lz4_margin already_applied; return 0; fi
     line="${calls[0]%%:*}"
     sed -i "${line}s/$margin/$required/" "$file" || return 1
+    build_event patches erofs_lz4_margin applied
     log_info "$(txt "已提高 EROFS LZ4 原地解压余量下限" "Raised the EROFS LZ4 in-place decompression margin")"
 }
