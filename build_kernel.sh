@@ -149,70 +149,42 @@ config_language() {
 # 交互式菜单
 # ================================================================
 
-# GitHub 镜像源预设列表
-GITHUB_MIRROR_PRESETS=(
-    "https://gh-proxy.com/"
-    "https://gh.llkk.cc/"
-    "https://gh.ddlc.top/"
-)
-
 config_mirrors() {
+    local result idx m val
     while true; do
         echo ""
         echo -e "${CYAN}─── $(txt "GitHub 镜像源" "GitHub Mirror") ───${NC}"
-        echo -e "$(txt "当前" "Current"): ${GREEN}${CUSTOM_GITHUB_MIRROR:-$(txt "未设置 (直连)" "Not set (direct)")}${NC}"
+        echo -e "$(txt "当前" "Current"): ${GREEN}$(mirror_label)${NC}"
         echo ""
 
-        local opts=("$(txt "保持当前" "Keep current")" "$(txt "清除 (直连)" "Clear (direct)")")
-        for m in "${GITHUB_MIRROR_PRESETS[@]}"; do
-            opts+=("$m")
-        done
-        opts+=("$(txt "自定义输入" "Custom input")")
-
-        local result=$(select_option "$(txt "选择 GitHub 镜像:" "Select GitHub mirror:")" "${opts[@]}")
-        local idx="${result%%$'\t'*}"
+        local opts=("$(txt '保持当前 / 返回' 'Keep current / back')" "$(txt '直连' 'Direct')" "$(txt '自动回退' 'Automatic failover')"
+                    "${GITHUB_MIRROR_PRESETS[@]}" "$(txt '自定义输入' 'Custom input')" "$(txt '全部测速' 'Test all mirrors')" "$(txt '网络诊断' 'Network diagnostics')")
+        result=$(select_option "$(txt '选择 GitHub 镜像:' 'Select GitHub mirror:')" "${opts[@]}") || return 1
+        idx="${result%%$'\t'*}"
         case $idx in
-            0) break ;;  # 保持当前，返回上级
-            1) CUSTOM_GITHUB_MIRROR="" ; break ;;  # 清除，返回上级
-            *)
-                local preset_count=${#GITHUB_MIRROR_PRESETS[@]}
-                local preset_idx=$((idx - 2))
-                if [ "$preset_idx" -ge 0 ] && [ "$preset_idx" -lt "$preset_count" ]; then
-                    CUSTOM_GITHUB_MIRROR="${GITHUB_MIRROR_PRESETS[$preset_idx]}"
-                else
-                    read -r -p "$(echo -e "${YELLOW}$(txt "输入 GitHub 镜像前缀:" "Enter GitHub mirror prefix:")${NC} ")" val
-                    CUSTOM_GITHUB_MIRROR="${val:-}"
+            0) return 0 ;;
+            1) MIRROR_MODE=direct; CUSTOM_GITHUB_MIRROR=''; break ;;
+            2) MIRROR_MODE=auto; CUSTOM_GITHUB_MIRROR=''; break ;;
+            3|4|5) val="${opts[$idx]}" ;;
+            6)
+                read -r -p "$(txt '输入镜像前缀: ' 'Mirror prefix: ')" val || return 1
+                if [[ ! $val =~ ^https?://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?$ ]]; then
+                    log_error "$(txt '无效镜像地址' 'Invalid mirror URL')"; continue
                 fi
                 ;;
+            7) for m in "${GITHUB_MIRROR_PRESETS[@]}"; do _speedtest_single "$m"; done; continue ;;
+            8) network_diagnostics; continue ;;
         esac
-        echo -e "  GitHub $(txt "镜像" "mirror") → ${GREEN}${CUSTOM_GITHUB_MIRROR:-$(txt "直连" "direct")}${NC}"
-
-        # 选择后询问是否测速
-        if [ -n "${CUSTOM_GITHUB_MIRROR:-}" ]; then
-            if confirm "$(txt "是否对所选镜像进行测速（拉取约23M的视频文件，测速设置30s超时）?" "Speed test the selected mirror? This downloads a ~23MB video with a 30s timeout.")" "y"; then
-                _speedtest_single "$CUSTOM_GITHUB_MIRROR"
-                if confirm "$(txt "是否使用该镜像源?" "Use this mirror?")" "y"; then
-                    break
-                fi
-                CUSTOM_GITHUB_MIRROR=""
-                continue
-            else
-                break
-            fi
+        val="${val%/}/"
+        if confirm "$(txt '测速所选镜像 (约 23 MB)?' 'Test this mirror (~23 MB)?')" n; then
+            _speedtest_single "$val"
+            confirm "$(txt '使用该镜像?' 'Use this mirror?')" y || continue
         fi
+        MIRROR_MODE=manual
+        CUSTOM_GITHUB_MIRROR="$val"
         break
     done
-
-    # 保存配置
-    cat > "$MIRRORS_CONF" << EOF
-# ================================================================
-# 镜像源配置文件
-# ================================================================
-use_custom_mirror=true
-CUSTOM_GITHUB_MIRROR="${CUSTOM_GITHUB_MIRROR:-}"
-EOF
-    # 立即加载到当前 shell，确保后续步骤（如 fetch_kernel_source）可用
-    source "$MIRRORS_CONF"
+    printf 'MIRROR_MODE=%q\nCUSTOM_GITHUB_MIRROR=%q\n' "$MIRROR_MODE" "$CUSTOM_GITHUB_MIRROR" > "$PROJECT_ROOT/.mirrors.conf"
     log_info "$(txt "镜像配置已保存" "Mirror config saved")"
 }
 
@@ -332,55 +304,18 @@ _select_kernel_archive() {
     _set_kernel_version_from_id "$id" || return 1
 }
 
-# 获取内核源码 (远程脚本)
+# 与上游 no-extract 脚本使用同一 Release，按真实资产列出可下载的版本。
 fetch_kernel_source() {
     echo ""
     echo -e "${CYAN}${BOLD}═══ $(txt "获取内核源码" "Fetch Kernel Source") ═══${NC}"
     echo ""
 
-    local script_url="https://raw.githubusercontent.com/404-GCross/GKI-Kernel-Source_Fetch/refs/heads/main/fetch_kernel_source_no-extract.sh"
-    local actual_url=$(mirror_github "$script_url")
-
-    log_info "$(txt "正在获取内核源码拉取脚本..." "Fetching kernel source fetch script...")"
-    log_info "$(txt "脚本地址" "Script URL"): $actual_url"
-    log_info "$(txt "拉取脚本语言" "Fetch script language"): ${APP_LANG:-zh}"
-
-    local tmp_dir clean_output version_line source_path archive_path
+    local archive_path
     mkdir -p "$HOME/kernel-sources" || return 1
-    tmp_dir=$(mktemp -d) || return 1
-    if ! curl -fsSL --retry 3 -o "$tmp_dir/fetch.sh" "$actual_url" ||
-       ! (cd "$HOME" && SCRIPT_LANG="${APP_LANG:-zh}" OUTPUT_DIR="$HOME/kernel-sources" bash "$tmp_dir/fetch.sh") 2>&1 | tee "$tmp_dir/output"; then
+    archive_path=$(fetch_source_release "$HOME/kernel-sources") || {
         log_error "$(txt "内核源码获取失败" "Kernel source fetch failed")"
-        rm -rf -- "$tmp_dir"
         return 1
-    fi
-    clean_output=$(sed 's/\x1b\[[0-9;]*m//g; s/\r$//' "$tmp_dir/output")
-    rm -rf -- "$tmp_dir"
-    version_line=$(sed -nE 's/^.*(目标版本：|Target version:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
-    source_path=$(sed -nE 's/^[[:space:]]*(源码路径：|Source path:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
-    archive_path=$(sed -nE 's/^[[:space:]]*(压缩包路径：|Archive path:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
-
-    if [ -n "$source_path" ] && [ -d "$source_path/common" ]; then
-        BUILD_CFG[kernel_source]="$source_path"
-        BUILD_CFG[kernel_source_tarball]=""
-        _set_kernel_version_from_id "$version_line" || return 1
-        log_info "$(txt "已自动设置内核源码路径" "Auto-detected kernel source path"): $source_path"
-        return 0
-    fi
-
-    # 兼容仅输出目标版本的旧脚本；绝不回退到目录中其他版本的包。
-    if [ -z "$archive_path" ] && [[ "$version_line" =~ $KERNEL_ID_PATTERN ]]; then
-        local candidate
-        for candidate in "$HOME/kernel-sources"/kernel-{full-,}source-"$version_line".tar.{zst,gz}; do
-            [ -f "$candidate" ] || continue
-            archive_path="$candidate"
-            break
-        done
-    fi
-    if [ ! -f "$archive_path" ]; then
-        log_error "$(txt "未找到下载的源码包，请手动选择" "Downloaded archive not found; select it manually"): $version_line"
-        return 1
-    fi
+    }
     _select_kernel_archive "$archive_path" || return 1
     log_info "$(txt "已自动设置内核源码包" "Auto-detected kernel source archive"): ${archive_path##*/}"
 }
@@ -818,7 +753,7 @@ show_config_summary() {
     echo -e "    $(txt "打包 AK3" "Package AK3"):     $(status_bool "${BUILD_CFG[package_boot]}")"
     echo ""
     echo -e "  ${BOLD}$(txt "镜像源:" "Mirrors:")${NC}"
-    echo -e "    GitHub:  ${GREEN}${CUSTOM_GITHUB_MIRROR:-$(txt "直连" "direct")}${NC}"
+    echo -e "    GitHub:  ${GREEN}$(mirror_label)${NC}"
     echo ""
     echo -e "  ${BOLD}$(txt "构建时间" "Build time")${NC}      ${GREEN}${BUILD_CFG[build_time]:-$(txt "当前UTC" "Current UTC")}${NC}"
     echo -e "  ${BOLD}$(txt "输出版本" "Output version")${NC}      ${GREEN}${BUILD_CFG[custom_version]:-$(txt "自动生成" "Auto-generated")}${NC}"
@@ -951,7 +886,7 @@ main_menu() {
         echo -ne "  1) $(txt "语言选择" "Language")"
         echo -e " ${GREEN}→ $(language_name)${NC}"
         echo -ne "  2) $(txt "镜像源配置" "Mirror configuration")"
-        echo -e " ${GREEN}→ ${CUSTOM_GITHUB_MIRROR:-$(txt "直连" "direct")}${NC}"
+        echo -e " ${GREEN}→ $(mirror_label)${NC}"
         echo "  3) $(txt "安装编译依赖" "Install build dependencies")"
         echo "  4) $(txt "获取内核源码" "Fetch kernel source")"
         echo -ne "  5) $(txt "选择脚本获取的内核源码" "Select downloaded kernel source")"

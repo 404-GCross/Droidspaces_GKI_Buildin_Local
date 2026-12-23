@@ -66,6 +66,7 @@ AnyKernel3/
 bootimgs/
 patch-rejects/
 .build_config
+.mirrors.conf
 
 # Toolchain
 gcc/
