@@ -163,6 +163,22 @@ esac
         self.cli('q\ny\n', quick=False)
         self.assertIn('OS_PATCH_LEVEL="2026-09"', self.config.read_text())
 
+    def test_release_checked_before_build_and_after_compile(self):
+        self.options['CUSTOM_VERSION'] = '测' * 22
+        self.cli(success=False)
+        self.assertFalse((self.home / 'build-called').exists())
+        self.options['CUSTOM_VERSION'] = '-test'
+        script = self.src / 'common/scripts/setlocalversion'
+        script.parent.mkdir()
+        original = '#!/bin/sh\necho "$res"\n'
+        script.write_text(original)
+        self.assertIn('Kernel release mismatch', self.cli(success=False))
+        self.assert_originals()
+        self.assertEqual(script.read_text(), original)
+        (self.home / 'test-image').write_bytes(self.image + b'Linux version 6.12.81-test (builder)')
+        self.cli()
+        self.assertEqual(script.read_text(), original)
+
 
 if __name__ == '__main__':
     unittest.main()

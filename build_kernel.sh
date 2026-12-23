@@ -14,6 +14,7 @@ set -euo pipefail
 # --- 加载公共库 ---
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT_DIR/scripts/lib/common.sh"
+source "$ROOT_DIR/scripts/lib/version.sh"
 source "$ROOT_DIR/scripts/lib/setup_env.sh"
 source "$ROOT_DIR/scripts/lib/features.sh"
 source "$ROOT_DIR/scripts/lib/build_core.sh"
@@ -696,8 +697,7 @@ config_optional() {
     echo -e "${CYAN}${BOLD}═══ $(txt "可选配置" "Optional Configuration") ═══${NC}"
     echo ""
 
-    read -r -p "$(echo -e "${YELLOW}$(txt "自定义版本名 (可选, 留空跳过; 不宜过长，过长会导致编译失败):" "Custom version name (optional; leave blank to skip; keep it short):")${NC} ")" ver
-    BUILD_CFG[custom_version]="$ver"
+    config_kernel_name || return 1
 
     read -r -p "$(echo -e "${YELLOW}$(txt "自定义构建时间 (可选, N或留空=当前UTC时间):" "Custom build time (optional, N/blank = current UTC):")${NC} ")" btime
     BUILD_CFG[build_time]="$btime"
@@ -844,6 +844,9 @@ _build_session() (
     local stage scratch="" run_dir="$1"
     stage=$(mktemp -d "$run_dir/work.XXXXXXXX") || return 1
     trap 'finish_build "$?" "$run_dir" "$stage" "$scratch"' EXIT
+    if [[ -n ${BUILD_CFG[custom_version]} && ${BUILD_CFG[sub_level]} != X ]]; then
+        kernel_release_name "${BUILD_CFG[kernel_version]}.${BUILD_CFG[sub_level]}" "${BUILD_CFG[custom_version]}" >/dev/null || return 1
+    fi
     if [ -n "${BUILD_CFG[kernel_source_tarball]:-}" ]; then
         mkdir -p "$HOME/kernel-sources" || return 1
         scratch=$(mktemp -d "$HOME/kernel-sources/.gki-build.XXXXXXXX") || return 1

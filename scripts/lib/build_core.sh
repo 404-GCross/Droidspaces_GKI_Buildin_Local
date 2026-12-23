@@ -45,6 +45,9 @@ finish_build() {
             config_root="$src/common"
             [ -d "$config_root" ] || config_root="$src"
             cp -- "$stage/gki_defconfig" "$config_root/arch/arm64/configs/gki_defconfig" || rc=1
+            if [ -f "$stage/setlocalversion.orig" ]; then
+                cp -p -- "$stage/setlocalversion.orig" "$config_root/scripts/setlocalversion" || rc=1
+            fi
         fi
         while IFS= read -r -d '' rej; do
             rel="${rej#"$src"/}"
@@ -147,6 +150,10 @@ run_build() {
         return 1
     fi
     log_info "$(txt "实际子版本号" "Actual sublevel"): $actual_sub"
+    local requested_release="" actual_release
+    if [ -n "$custom_version" ]; then
+        requested_release=$(kernel_release_name "$kernel_ver.$actual_sub" "$custom_version") || return 1
+    fi
 
     local current_sub="$actual_sub"
 
@@ -290,7 +297,7 @@ run_build() {
 
     cd "$work_kernel" || return 1
     if [ ! -f "tools/bazel" ] && [ -f "build/build.sh" ]; then
-        sed -i 's/-dirty//' "$common_dir/scripts/setlocalversion"
+        if [ -z "$custom_version" ]; then sed -i 's/-dirty//' "$common_dir/scripts/setlocalversion"; fi
     else
         sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' "$common_dir/BUILD.bazel"
         sed -i '/kmi_symbol_list_strict_mode/d' "$common_dir/BUILD.bazel"
@@ -299,12 +306,7 @@ run_build() {
     fi
 
     if [ -n "$custom_version" ]; then
-        local clean_ver=$(echo "$custom_version" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')
-        # 转义 Perl 双引号上下文中的特殊字符 (@ → 数组, $ → 变量)
-        local perl_ver=$(echo "$clean_ver" | sed 's/@/\\@/g; s/\$/\\$/g')
-        perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${perl_ver}"'"/s' "$common_dir/scripts/setlocalversion" 2>/dev/null || true
-        sed -i "\$s|echo \"\$res\"|echo \"${clean_ver}\"|" "$common_dir/scripts/setlocalversion" 2>/dev/null || true
-        sed -i '/^CONFIG_LOCALVERSION=/ s/="\([^"]*\)"/="'"$clean_ver"'"/' "$common_dir/arch/arm64/configs/gki_defconfig"
+        apply_kernel_name "$common_dir" "$kernel_ver.$actual_sub" "$custom_version" "$stage" || return 1
     fi
 
     # ==================== 设置构建时间 ====================
@@ -398,7 +400,12 @@ run_build() {
         log_error "$(txt '本次编译未生成有效 ARM64 Image，停止打包' 'No valid ARM64 Image produced by this build; refusing to package')"
         return 1
     fi
-    strings "$image" | grep 'Linux version' || true
+    actual_release=$(image_release_name "$image") || return 1
+    if [[ -n $requested_release && $actual_release != "$requested_release" ]]; then
+        log_error "$(txt '实际内核版本与请求不符' 'Kernel release mismatch'): $actual_release / $requested_release"
+        return 1
+    fi
+    if [ -n "$actual_release" ]; then log_info "Linux version $actual_release"; fi
     if [ "$ksu_variant" = None ]; then
         tag=NoRoot
     else
