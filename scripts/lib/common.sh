@@ -84,8 +84,30 @@ choose_language() {
 # --- 日志函数 (输出到 stderr，避免被 $() 捕获) ---
 log_info()  { echo -e "${GREEN}[INFO]${NC}  $(date '+%H:%M:%S') $*" >&2; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $(date '+%H:%M:%S') $*" >&2; }
-log_error() { echo -e "${RED}[ERROR]${NC} $(date '+%H:%M:%S') $*" >&2; }
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $(date '+%H:%M:%S') $*" >&2
+    if [ -n "${build_events:-}" ] && [ -d "${build_events%/*}" ]; then
+        printf '%s\n' "$*" > "${build_events%/*}/last-error" || true
+    fi
+}
 log_step()  { echo -e "\n${CYAN}${BOLD}>>>${NC} ${BOLD}$*${NC}" >&2; }
+
+# 函数可能在子 shell 中运行，事件写入本次构建的临时文件。
+build_event() {
+    [ -n "${build_events:-}" ] || return 0
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$build_events"
+}
+
+run_feature() {
+    local feature="${1#apply_}"
+    BUILD_CFG[phase]="$feature"
+    if "$@"; then
+        build_event features "$feature" success
+    else
+        build_event features "$feature" failed
+        return 1
+    fi
+}
 # --- 显示横幅 ---
 show_banner() {
     echo -e "${CYAN}${BOLD}"
@@ -99,45 +121,7 @@ show_banner() {
     echo -e "${NC}"
 }
 
-# --- 加载镜像配置 ---
-load_mirror_config() {
-    if [ -f "$MIRRORS_CONF" ]; then
-        source "$MIRRORS_CONF"
-    fi
-}
-
-# --- 镜像 URL 转换 ---
-# GitHub 镜像走反向代理模式: <mirror_prefix>/<完整原始URL>
-# 例如: https://gh.con.sh/https://github.com/user/repo.git
-mirror_github() {
-    local url="$1"
-    if [ "${use_custom_mirror:-false}" = "true" ] && [ -n "${CUSTOM_GITHUB_MIRROR:-}" ]; then
-        local mirror="${CUSTOM_GITHUB_MIRROR%/}"
-        echo "${mirror}/${url}"
-    else
-        echo "$url"
-    fi
-}
-
-# --- Git 克隆 (带镜像) ---
-git_clone() {
-    local repo_url="$1"
-    local target_dir="$2"
-    shift 2
-    local extra_args=("$@")
-    local actual_url="$repo_url"
-
-    # GitHub 镜像
-    if [[ "$repo_url" == *"github.com"* ]]; then
-        actual_url=$(mirror_github "$repo_url")
-    fi
-
-    if [ "$actual_url" != "$repo_url" ]; then
-        log_info "$(txt "使用镜像源克隆" "Cloning through mirror"): $actual_url ($(txt "原始" "original"): $repo_url)"
-    fi
-
-    git clone "$actual_url" "$target_dir" "${extra_args[@]}"
-}
+source "$SCRIPT_DIR/network.sh"
 
 # --- 确认提示 ---
 confirm() {
@@ -175,7 +159,7 @@ select_option() {
 
     local choice
     while true; do
-        read -r -p "$(echo -e "${YELLOW}$(txt "请选择" "Select") [1-${#options[@]}]:${NC} ")" choice
+        read -r -p "$(echo -e "${YELLOW}$(txt "请选择" "Select") [1-${#options[@]}]:${NC} ")" choice || return 1
         if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#options[@]}" ]; then
             printf '%d\t%s\n' "$((choice-1))" "${options[$((choice-1))]}"
             return 0

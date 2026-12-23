@@ -1,4 +1,6 @@
 """Offline CLI regression tests. Only the external compiler and downloads are stubbed."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -97,6 +99,9 @@ esac
         self.options.update(KSU_VARIANT='None', DROIDSPACES='on')
         self.assertIn('Patch conflict', self.cli(success=False))
         self.assertTrue(list(self.out.glob('logs/*/patch-rejects/*.patch')))
+        reports = [json.loads(p.read_text()) for p in self.out.glob('logs/*/build-info.json')]
+        self.assertEqual({r['phase'] for r in reports}, {'kernelsu', 'droidspaces'})
+        self.assertTrue(any('conflict' in r['patches'].values() for r in reports))
         self.assertFalse((self.home / 'build-called').exists())
         self.assert_originals()
 
@@ -105,10 +110,15 @@ esac
         with tarfile.open(archive, 'w:gz') as tar:
             tar.add(self.src, arcname='wrapped')
         self.options.update(KERNEL_SOURCE_TARBALL=archive)
+        Path(str(archive) + '.sha256').write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + '  ' + archive.name + '\n')
         self.cli(result='fail', success=False)
         log, = self.out.glob('logs/*/build.log')
         self.assertIn('Bazel build failed', log.read_text())
         self.assertEqual((log.parent / 'patch-rejects/common/failure.rej').read_text(), 'rejection\n')
+        report = json.loads((log.parent / 'build-info.json').read_text())
+        self.assertEqual((report['phase'], report['source']['checksum']), ('compile', 'verified'))
+        self.assertEqual(report['error'], 'Bazel build failed')
+        self.assertEqual(report['artifacts'], [])
         self.assertTrue(archive.exists())
         self.assertFalse(list((self.home / 'kernel-sources').glob('.gki-build.*')))
         self.assert_originals()
@@ -126,6 +136,18 @@ esac
         executable(self.home / 'bin/zip', 'exit 2\n')
         self.cli(success=False)
         self.assert_originals()
+
+    def test_reports_are_scoped_to_one_build(self):
+        self.cli()
+        success = (self.out / 'build-info.json').read_text()
+        report = json.loads(success)
+        self.assertEqual((report['status'], report['phase']), ('success', 'complete'))
+        self.assertEqual(len(report['artifacts']), 2)
+        self.assertTrue((self.out / 'build-info.txt').is_file())
+        subprocess.run(['sha256sum', '-c', '--quiet', 'SHA256SUMS'], cwd=self.out, check=True)
+        self.cli(result='fail', success=False)
+        self.assertEqual((self.out / 'build-info.json').read_text(), success)
+        self.assertEqual(len(list(self.out.glob('logs/*/config.diff'))), 2)
 
     def test_legacy_build_image_only(self):
         (self.src / 'tools/bazel').unlink()
@@ -162,6 +184,71 @@ esac
         self.options.update(KERNEL_SOURCE_TARBALL='kernel-full-source-android16-6.12-92-2026-09.tar.zst')
         self.cli('q\ny\n', quick=False)
         self.assertIn('OS_PATCH_LEVEL="2026-09"', self.config.read_text())
+
+    def test_release_checked_before_build_and_after_compile(self):
+        self.options['CUSTOM_VERSION'] = '测' * 22
+        self.cli(success=False)
+        self.assertFalse((self.home / 'build-called').exists())
+        self.options['CUSTOM_VERSION'] = '-test'
+        script = self.src / 'common/scripts/setlocalversion'
+        script.parent.mkdir()
+        original = '#!/bin/sh\necho "$res"\n'
+        script.write_text(original)
+        self.assertIn('Kernel release mismatch', self.cli(success=False))
+        self.assert_originals()
+        self.assertEqual(script.read_text(), original)
+        (self.home / 'test-image').write_bytes(self.image + b'Linux version 6.12.81-test (builder)')
+        self.cli()
+        self.assertEqual(script.read_text(), original)
+
+    def test_nova_dev_uses_main_count_and_build_version(self):
+        self.options.update(KSU_VARIANT='SukiSU-Ultra', KSU_BRANCH='Dev', USE_KPM='disabled')
+        drivers = self.src / 'common/drivers'
+        drivers.mkdir()
+        (drivers / 'Kconfig').write_text('menu "Device Drivers"\nendmenu\n')
+        (drivers / 'Makefile').touch()
+        nova = self.src / 'KernelSU'
+        (nova / '.git').mkdir(parents=True)
+        (nova / 'kernel/kbuild-config').mkdir(parents=True)
+        (nova / 'kernel/Kbuild').write_text('include kbuild-config/version.mk\n')
+        (nova / 'kernel/kbuild-config/version.mk').write_text(
+            'VERSION_BASE := 30000\nVERSION_OFFSET := 996\n'
+            'KSU_VERSION := $(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET))\n')
+        (nova / 'kernel/Kconfig').write_text('config KSU\nconfig KPM\n    default y\n')
+        git = self.home / 'bin/git'
+        git.write_text(git.read_text().replace('if [[ $1 == clone', '''
+if [[ $1 == -C ]]; then
+    case "$3" in
+        remote) echo https://github.com/SukiSU-Nova/SukiSU-Nova.git ;;
+        branch) echo dev ;;
+        rev-parse) echo false ;;
+        show-ref) exit 1 ;;
+        rev-list) test "$5" = origin/main; echo 4202 ;;
+    esac
+elif [[ $1 == clone''', 1))
+        with (self.src / 'tools/bazel').open('a') as f:
+            f.write('echo "-- SukiSU version: 35200 [v3.0.0]"\n')
+        self.assertIn('35198', self.cli())
+        report = json.loads((self.out / 'build-info.json').read_text())
+        self.assertEqual(report['ksu']['calculated'], '35198')
+        self.assertEqual(report['ksu']['version'], '35200')
+        self.assertTrue((self.out / 'android16-6.12.81-SukiSU-Nova(35200)-AnyKernel3.zip').exists())
+        fragment = self.defconfig.with_name('ksu.fragment')
+        self.assertIn('CONFIG_KPM=n', fragment.read_text())
+        self.options['USE_KPM'] = 'enabled'
+        self.cli()
+        self.assertIn('CONFIG_KPM=y', fragment.read_text())
+
+    def test_bilingual_menu_and_saved_modes(self):
+        for lang, label in [('en', 'Match kernel version'), ('zh', '匹配内核版本')]:
+            self.options['APP_LANG'] = lang
+            out = self.cli('2\n3\n8\n3\n2\ny\n1\nq\ny\n', quick=False)
+            self.assertIn(label, out)
+            self.assertIn('MIRROR_MODE=auto', (self.home / '.mirrors.conf').read_text())
+            config = self.config.read_text()
+            self.assertIn('MANAGER_MODE="match"', config)
+            self.assertIn('KSU_VARIANT="SukiSU-Nova"', config)
+            self.assertIn('KSU_BRANCH="Dev(开发)"', config)
 
 
 if __name__ == '__main__':

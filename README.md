@@ -53,11 +53,11 @@ chmod +x build_kernel.sh
 
 版本选择：支持 Android 12 ~ 17，内核版本 5.10 / 5.15 / 6.1 / 6.6 / 6.12 / 6.18
 
-镜像加速：可以使用镜像源进行源码拉取以及编译中涉及的github项目拉取
+镜像加速：菜单 `2` 可选直连（默认）、固定镜像、自定义 HTTP(S) 前缀或自动回退。自动模式依次尝试预设镜像和直连。支持全部测速和分别检查 Git、HTTP、GitHub API。个人设置写入 `.mirrors.conf`，优先于 `config/mirrors.conf`。
 
-自定义镜像：支持手动输入任意镜像 URL
+遇到临时网络错误时，Git 克隆最多重试 3 次，下载最多重试 5 次。带 SHA256 的文件支持本次下载内断点续传，不支持 Range 的服务器会从头下载。
 
-源码拉取：菜单 `4` 调用 [GKI-Kernel-Source_Fetch](https://github.com/404-GCross/GKI-Kernel-Source_Fetch) 下载源码。菜单 `5` 可以重新选择 `~/kernel-sources/` 中的完整包 `kernel-full-source-android16-6.12-81-2026-06.tar.zst` 或旧包 `kernel-source-android16-6.12-81.tar.gz`。完整包需要 `zstd`（菜单 `3` 安装）。
+源码拉取：菜单 `4` 从 [GKI-Kernel-Source_Fetch](https://github.com/404-GCross/GKI-Kernel-Source_Fetch) 的下载脚本读取 Release 标签，按实际可用的分卷列出版本。下载后逐卷校验，合并并核对 SHA256，复用菜单 `2` 的镜像设置。菜单 `5` 可以重新选择 `~/kernel-sources/` 中的完整包 `kernel-full-source-android16-6.12-81-2026-06.tar.zst` 或旧包 `kernel-source-android16-6.12-81.tar.gz`。需要 Python 3、`zstd` 等依赖（菜单 `3` 安装）。
 
 选择压缩包后，脚本自动识别版本和补丁月份，构建结束时只清理本次解压的临时目录。自备源码请用菜单 `6` 选择包含 `common/` 的目录，再用菜单 `7` 指定版本。手动目录会被原地修改。
 
@@ -67,17 +67,29 @@ NTSync：菜单 `N` 可独立开关，无需先启用 Droidspaces。菜单 `9` �
 
 安全修复：启用 Droidspaces 时默认开启 GhostLock 修复链，可在菜单 `A` 调整。旧配置中的 `USE_CVE` 仍可读取。
 
-内建 Root：菜单 `8` 可选 NoRoot、BakaSU（兼容旧配置 `ReSukiSU`）或官方 KernelSU，Stable 对应 `main`，Dev 对应 `dev`。复用手动源码时，已有的 `KernelSU/` 必须是所选仓库和分支的完整 Git 检出。KPM 仅在所选 BakaSU 源码声明 `CONFIG_KPM` 时提供。
+内建 Root：菜单 `8` 可选 NoRoot、BakaSU（兼容旧配置 `ReSukiSU`）、[SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova)（兼容 `SukiSU`、`SukiSU-Ultra`）或官方 KernelSU。Stable 对应 `main`，Dev 对应 `dev`。复用手动源码时，已有的 `KernelSU/` 必须是所选仓库和分支的完整 Git 检出。Nova 的 `dev` 也需要 `main` 或 `origin/main` 的历史用于计算版本；编译日志可识别版本号时优先采用实际值。菜单 `A` 可预选 Nova 的 KPM，默认关闭，集成后根据 Kconfig 复核。
+
+选择非 NoRoot 变体后可以设置管理器下载模式（`.build_config` 中的 `MANAGER_MODE`）：
+
+- `links`（默认）：仅显示官方 Release 和 Actions 链接。
+- `match`：按版本号匹配公开 Release，未匹配时用已登录的 GitHub CLI 查询同一提交的成功 Actions 构建。需要认证的请求直接访问 GitHub。找不到对应 APK 时显示手动下载链接。
+- `latest`：下载最新正式版；版本号不同时会给出提示。
+
+脚本检查 APK 文件结构、ARM64 动态库、ZIP 完整性及 Release 提供的 SHA256。管理器单独保存在 `manager/` 下，下载失败不影响内核产物。
 
 菜单 `A` 还可配置新版多文件 Re-Kernel 驱动以及 ZRAM 增强（仅 5.10 至 6.6）。
 
-自定义功能：可自定义内核版本名称，构建时间
+菜单 `0` 可设置构建时间和内核名。版本名可输入后缀（如 `-GCross`）或完整版本，支持中英文、数字及 `_.+@-`。完整版本最多 64 个 UTF-8 字节，超限可重新输入、截断后缀或恢复默认。构建前按源码实际子版本复核，使用自定义名称时还会核对 Image 中的版本。
 
 ### 构建产物与排错
 
 每次编译使用独立的 `dist` 目录。脚本检查 ARM64 `Image` 文件头，并比对刷机包内的镜像与本次产物。完成校验后才替换输出目录下的 `Image` 和同名 AnyKernel3 包，不清空其他文件。失败后目录里可能仍有上一次成功构建的产物，请以本次退出码和日志为准。
 
-`./build_kernel.sh --quick` 复用上次配置。日志保存在输出目录的 `logs/<时间戳.随机标识>/build.log`，补丁冲突时查看同目录下的 `patch-rejects/`。本地离线回归测试：`python3 tests/test_build.py`（使用模拟编译器和下载，不生成可刷入内核）。
+`./build_kernel.sh --quick` 复用上次配置。每次构建在输出目录的 `logs/<时间戳.随机标识>/` 保存 `build.log`、`build-info.json` 和 `build-info.txt`。报告记录阶段、退出码、版本、依赖提交、功能配置、补丁状态和产物信息。已进入配置阶段的构建还会保留 `config.diff`，补丁冲突时查看 `patch-rejects/`。
+
+成功构建会同时更新输出目录的两份报告和 `SHA256SUMS`。在输出目录执行 `sha256sum -c SHA256SUMS` 即可校验本次产物。失败构建的报告只保存在当次日志目录，避免把旧文件计入本次结果。
+
+本地离线回归测试：`python3 -B -m unittest discover -s tests -v`（使用模拟编译器和下载，不生成可刷入内核）。
 
 ## 📊 支持的内核版本
 Android 12	5.10	43 / 66 / 81 / 101 / 198 / 246 / 256 等版本

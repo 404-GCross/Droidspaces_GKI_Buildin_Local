@@ -13,6 +13,7 @@ BUILD_CFG[os_patch_level]=""
 BUILD_CFG[revision]=""
 BUILD_CFG[ksu_variant]="None"
 BUILD_CFG[ksu_branch]="Stable(标准)"
+BUILD_CFG[manager_mode]=links
 BUILD_CFG[custom_version]=""
 BUILD_CFG[build_time]=""
 BUILD_CFG[use_zram]="false"
@@ -44,7 +45,14 @@ finish_build() {
         if [ -f "$stage/gki_defconfig" ]; then
             config_root="$src/common"
             [ -d "$config_root" ] || config_root="$src"
+            if [ ! -f "$stage/config.diff" ]; then
+                diff -u "$stage/gki_defconfig" "$config_root/arch/arm64/configs/gki_defconfig" > "$stage/config.diff"
+            fi
+            cp -- "$stage/config.diff" "$log_dir/config.diff"
             cp -- "$stage/gki_defconfig" "$config_root/arch/arm64/configs/gki_defconfig" || rc=1
+            if [ -f "$stage/setlocalversion.orig" ]; then
+                cp -p -- "$stage/setlocalversion.orig" "$config_root/scripts/setlocalversion" || rc=1
+            fi
         fi
         while IFS= read -r -d '' rej; do
             rel="${rej#"$src"/}"
@@ -54,6 +62,11 @@ finish_build() {
         done < <(find "$src" -path "$log_dir" -prune -o -type f -name '*.rej' -newer "$stage/started" -print0)
     fi
     [ ! -d "$log_dir/patch-rejects" ] || log_warn "$(txt '补丁诊断' 'Patch diagnostics'): $log_dir/patch-rejects"
+    local key
+    if ! { for key in "${!BUILD_CFG[@]}"; do printf '%s\0%s\0' "$key" "${BUILD_CFG[$key]}"; done; } |
+         python3 "$SCRIPT_DIR/build_report.py" "$rc" "$log_dir" "$stage"; then
+        log_warn "$(txt '构建报告生成失败，请查看日志' 'Failed to generate report; see build log')"
+    fi
     [ -z "$scratch" ] || rm -rf -- "$scratch"
     rm -rf -- "$stage"
     if [ "$rc" -ne 0 ]; then log_error "$(txt '构建失败，日志' 'Build failed; log'): $log_dir/build.log"; fi
@@ -81,7 +94,6 @@ run_build() {
     local package_boot="${BUILD_CFG[package_boot]:-true}"
 
     local stage="$1" build_dir="${BUILD_CFG[output_dir]}"
-    touch "$stage/started" || return 1
     log_info "$(txt "构建目录" "Build directory"): $build_dir"
 
     # ==================== 准备内核源码 ====================
@@ -147,12 +159,17 @@ run_build() {
         return 1
     fi
     log_info "$(txt "实际子版本号" "Actual sublevel"): $actual_sub"
+    BUILD_CFG[actual_sub]="$actual_sub"
+    local requested_release="" actual_release
+    if [ -n "$custom_version" ]; then
+        requested_release=$(kernel_release_name "$kernel_ver.$actual_sub" "$custom_version") || return 1
+    fi
 
     local current_sub="$actual_sub"
 
     # ==================== CVE-2026-43499 rtmutex 修复链 ====================
     if [ "$cve_patch" = "true" ]; then
-        apply_cve_2026_43499 "$work_kernel" "$kernel_ver" "$actual_sub" || return 1
+        run_feature apply_cve_2026_43499 "$work_kernel" "$kernel_ver" "$actual_sub" || return 1
     fi
 
     # ==================== 修复 glibc 2.38 兼容性 ====================
@@ -184,7 +201,7 @@ run_build() {
         log_info "$(txt "跳过 KernelSU (纯GKI内核)" "Skipping KernelSU (pure GKI kernel)")"
     else
         cd "$work_kernel" || return 1
-        apply_kernelsu "$work_kernel" "$ksu_variant" "$ksu_branch" || return 1
+        run_feature apply_kernelsu "$work_kernel" "$ksu_variant" "$ksu_branch" || return 1
     fi
 
     # ==================== 应用功能补丁 ====================
@@ -193,32 +210,34 @@ run_build() {
     # ZRAM
     if [ "$use_zram" = "true" ]; then
         local sukisu_patches="$stage/SukiSU_patch"
+        BUILD_CFG[phase]=zram
         git_clone "https://github.com/ShirkNeko/SukiSU_patch.git" "$sukisu_patches" --depth 1 || return 1
-        apply_zram "$work_kernel" "$kernel_ver" "$sukisu_patches" || return 1
+        run_feature apply_zram "$work_kernel" "$kernel_ver" "$sukisu_patches" || return 1
     fi
 
     # Re-Kernel
     if [ "$use_rekernel" = "true" ]; then
-        apply_rekernel "$work_kernel" || return 1
+        run_feature apply_rekernel "$work_kernel" || return 1
     fi
 
     # Droidspaces
     if [ "$droidspaces" != "off" ]; then
-        apply_droidspaces "$work_kernel" "$android_ver" "$kernel_ver" "$droidspaces" "$defconfig" || return 1
+        run_feature apply_droidspaces "$work_kernel" "$android_ver" "$kernel_ver" "$droidspaces" "$defconfig" || return 1
     fi
     if [ "${BUILD_CFG[droidspaces_ntsync]}" = true ]; then
-        apply_ntsync "$work_kernel" "$android_ver" "$kernel_ver" "$defconfig" || return 1
+        run_feature apply_ntsync "$work_kernel" "$android_ver" "$kernel_ver" "$defconfig" || return 1
     fi
 
-    apply_erofs_lz4_margin "$common_dir" || return 1
+    run_feature apply_erofs_lz4_margin "$common_dir" || return 1
     if [ "$kernel_ver" = 6.6 ]; then
-        apply_gki_66_module_compat "$common_dir" || return 1
+        run_feature apply_gki_66_module_compat "$common_dir" || return 1
     fi
     if [ "$kernel_ver" = 6.12 ] && [ -f "$work_kernel/tools/bazel" ]; then
-        apply_gki_612_module_compat "$common_dir" || return 1
+        run_feature apply_gki_612_module_compat "$common_dir" || return 1
     fi
 
     # ==================== 配置内核选项 ====================
+    BUILD_CFG[phase]=configure
     log_step "$(txt "配置内核选项" "Configure kernel options")"
     cd "$work_kernel" || return 1
 
@@ -240,12 +259,13 @@ run_build() {
         set_kernel_option "$defconfig" CONFIG_MODULE_SIG n || return 1
     fi
 
-    if [[ "$use_kpm" == enabled* ]]; then
-        if ! kpm_available; then
-            log_error "$(txt '当前源码不支持 KPM' 'KPM is unavailable in these sources')"
-            return 1
-        fi
-        set_kernel_option "$defconfig" CONFIG_KPM y || return 1
+    if kpm_available; then
+        local kpm_value=n
+        [[ $use_kpm != enabled* ]] || kpm_value=y
+        set_kernel_option "$defconfig" CONFIG_KPM "$kpm_value" || return 1
+    elif [[ $use_kpm == enabled* ]]; then
+        log_error "$(txt '当前源码不支持 KPM' 'KPM is unavailable in these sources')"
+        return 1
     fi
 
     # BakaSU + 特定版本 KALLSYMS 修复
@@ -290,7 +310,7 @@ run_build() {
 
     cd "$work_kernel" || return 1
     if [ ! -f "tools/bazel" ] && [ -f "build/build.sh" ]; then
-        sed -i 's/-dirty//' "$common_dir/scripts/setlocalversion"
+        if [ -z "$custom_version" ]; then sed -i 's/-dirty//' "$common_dir/scripts/setlocalversion"; fi
     else
         sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' "$common_dir/BUILD.bazel"
         sed -i '/kmi_symbol_list_strict_mode/d' "$common_dir/BUILD.bazel"
@@ -299,12 +319,7 @@ run_build() {
     fi
 
     if [ -n "$custom_version" ]; then
-        local clean_ver=$(echo "$custom_version" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+//')
-        # 转义 Perl 双引号上下文中的特殊字符 (@ → 数组, $ → 变量)
-        local perl_ver=$(echo "$clean_ver" | sed 's/@/\\@/g; s/\$/\\$/g')
-        perl -i -0777 -pe 's/(.*)echo "\$\{KERNELVERSION\}\$\{file_localversion\}\$\{config_localversion\}\$\{LOCALVERSION\}\$\{scm_version\}"/$1echo "\$\{KERNELVERSION\}'"${perl_ver}"'"/s' "$common_dir/scripts/setlocalversion" 2>/dev/null || true
-        sed -i "\$s|echo \"\$res\"|echo \"${clean_ver}\"|" "$common_dir/scripts/setlocalversion" 2>/dev/null || true
-        sed -i '/^CONFIG_LOCALVERSION=/ s/="\([^"]*\)"/="'"$clean_ver"'"/' "$common_dir/arch/arm64/configs/gki_defconfig"
+        apply_kernel_name "$common_dir" "$kernel_ver.$actual_sub" "$custom_version" "$stage" || return 1
     fi
 
     # ==================== 设置构建时间 ====================
@@ -331,6 +346,7 @@ run_build() {
     fi
 
     # ==================== 编译内核 ====================
+    BUILD_CFG[phase]=compile
     log_step "$(txt "编译内核" "Build kernel")"
     cd "$work_kernel" || return 1
 
@@ -351,6 +367,7 @@ run_build() {
     local dist="$stage/dist"
     mkdir "$dist" || return 1
     if [ -f "tools/bazel" ]; then
+        BUILD_CFG[build_system]=bazel
         log_info "$(txt "使用 Bazel 编译..." "Building with Bazel...")"
 
         # modules_install 创建 build/source → 源码树的符号链接，
@@ -376,13 +393,14 @@ run_build() {
         { [ "$kernel_ver" = "6.12" ] || [ "$kernel_ver" = "6.18" ]; } && lto_flag="--lto=none"
 
         cd "$work_kernel" || return 1
-        tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast "$lto_flag" $frag_flag //common:kernel_aarch64_dist -- --dist_dir="$dist" || {
+        tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast "$lto_flag" $frag_flag //common:kernel_aarch64_dist -- --dist_dir="$dist" 2>&1 | tee "$stage/compiler.log" || {
             log_error "$(txt "Bazel 编译失败" "Bazel build failed")"
             return 1
         }
     elif [ -f "build/build.sh" ]; then
+        BUILD_CFG[build_system]=build.sh
         log_info "$(txt "使用 build.sh 编译..." "Building with build.sh...")"
-        DIST_DIR="$dist" LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || {
+        DIST_DIR="$dist" LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" 2>&1 | tee "$stage/compiler.log" || {
             log_error "$(txt "内核编译失败" "Kernel build failed")"
             return 1
         }
@@ -392,18 +410,27 @@ run_build() {
     fi
 
     # ARM64 Image 头偏移 0x38 为 ARM\x64。
+    BUILD_CFG[phase]=verify_image
     local image="$dist/Image" zip_name="" tag="$ksu_variant" ksu_ver=""
     if [ ! -s "$image" ] || [ ! -f "$image" ] || [ -L "$image" ] ||
        [ "$(od -An -tx1 -j56 -N4 "$image" | tr -d '[:space:]')" != 41524d64 ]; then
         log_error "$(txt '本次编译未生成有效 ARM64 Image，停止打包' 'No valid ARM64 Image produced by this build; refusing to package')"
         return 1
     fi
-    strings "$image" | grep 'Linux version' || true
+    actual_release=$(image_release_name "$image") || return 1
+    BUILD_CFG[release]="$actual_release"
+    if [[ -n $requested_release && $actual_release != "$requested_release" ]]; then
+        log_error "$(txt '实际内核版本与请求不符' 'Kernel release mismatch'): $actual_release / $requested_release"
+        return 1
+    fi
+    if [ -n "$actual_release" ]; then log_info "Linux version $actual_release"; fi
     if [ "$ksu_variant" = None ]; then
         tag=NoRoot
     else
         [ "$ksu_variant" != Official ] || tag=KernelSU
         ksu_ver=$(cat "$work_kernel/KernelSU/.ksu_version") || return 1
+        ksu_ver=$(ksu_build_version "$ksu_ver" "$stage/compiler.log") || return 1
+        BUILD_CFG[ksu_version]="$ksu_ver"
         [[ "$ksu_ver" =~ ^[0-9]+$ ]] || return 1
         tag+="($ksu_ver)"
     fi
@@ -412,6 +439,7 @@ run_build() {
         log_info "$(txt "跳过打包，仅输出内核镜像" "Skipping package step; outputting kernel image only")"
     else
         # ==================== AnyKernel3 打包 ====================
+        BUILD_CFG[phase]=package
         log_step "$(txt '创建 AnyKernel3 刷入包' 'Create AnyKernel3 flash package')"
         local ak3="$stage/AnyKernel3"
         zip_name="${android_ver}-${kernel_ver}.${actual_sub}-${tag}-AnyKernel3.zip"
@@ -425,8 +453,10 @@ run_build() {
         fi
         [ ! -d "$build_dir/$zip_name" ] || return 1
     fi
+    BUILD_CFG[phase]=publish
     mv -fT -- "$image" "$build_dir/Image" || return 1
     if [ -n "$zip_name" ]; then mv -fT -- "$stage/$zip_name" "$build_dir/$zip_name" || return 1; fi
+    BUILD_CFG[zip_file]="$zip_name"
 
     # ==================== 构建完成 ====================
     echo ""
@@ -440,6 +470,7 @@ run_build() {
     if [ -n "$zip_name" ]; then ls -lh "$build_dir/$zip_name"; fi
     ls -lh "$build_dir/Image"
     if [ -n "$ksu_ver" ]; then
-        echo "$(txt '管理器下载' 'Manager download') ($ksu_variant $ksu_ver / $(ksu_branch_name "$ksu_branch")): https://github.com/$(ksu_repo "$ksu_variant")/actions/workflows/build-manager.yml"
+        handle_manager "$ksu_variant" "$ksu_ver" "$work_kernel/KernelSU" "$stage/manager" "$build_dir" || log_warn "$(txt '管理器下载失败' 'Manager download failed')"
     fi
+    BUILD_CFG[phase]=complete
 }

@@ -30,6 +30,7 @@ register_driver() {
 ksu_repo() {
     case "$1" in
         BakaSU|ReSukiSU) echo Baka-SU/BakaSU ;;
+        SukiSU-Nova) echo SukiSU-Nova/SukiSU-Nova ;;
         Official) echo tiann/KernelSU ;;
         *) log_error "$(txt '未知 KernelSU 变体' 'Unknown KernelSU variant'): $1"; return 1 ;;
     esac
@@ -45,33 +46,41 @@ ksu_branch_name() {
 
 kpm_available() {
     local root="${BUILD_CFG[kernel_source]}"
-    [[ ${BUILD_CFG[ksu_variant]} == BakaSU && -n "$root" && -d "$root/KernelSU/kernel" ]] || return 1
+    case "${BUILD_CFG[ksu_variant]}" in BakaSU|SukiSU-Nova) ;; *) return 1 ;; esac
+    # 源码包尚未解压时允许预选 Nova 的 KPM；集成后再按 Kconfig 确认。
+    if [[ -z $root || ! -d $root/KernelSU/kernel ]]; then
+        [[ ${BUILD_CFG[ksu_variant]} == SukiSU-Nova ]]
+        return
+    fi
     grep -rqsE --include='Kconfig*' '^[[:space:]]*(menuconfig|config)[[:space:]]+KPM([[:space:]]|$)' "$root/KernelSU/kernel"
 }
 
 # 直接检出选定的分支。上游 setup.sh 在 checkout 失败时会回退到默认分支。
 apply_kernelsu() {
-    local root="$1" variant="$2" repo branch origin count version
+    local root="$1" variant="$2" repo branch origin version clone_args=(--single-branch)
     local src="$root/KernelSU" drivers="$root/common/drivers"
     repo=$(ksu_repo "$variant") || return 1
     branch=$(ksu_branch_name "$3") || return 1
     log_step "$(txt '集成 KernelSU' 'Integrate KernelSU'): $repo ($branch)"
     if [ ! -e "$src" ]; then
-        git_clone "https://github.com/$repo.git" "$src" --branch "$branch" --single-branch || return 1
+        if [[ $variant == SukiSU-Nova && $branch == dev ]]; then clone_args=(); fi
+        git_clone "https://github.com/$repo.git" "$src" --branch "$branch" "${clone_args[@]}" || return 1
     fi
     origin=$(git -C "$src" remote get-url origin) || return 1
     origin="${origin%.git}"
     if [[ $variant = BakaSU && $origin == */ReSukiSU/ReSukiSU ]]; then origin="https://github.com/$repo"; fi
-    if [[ $origin != */"$repo" || ! -e "$src/.git" || ! -s "$src/kernel/Kbuild" ]] ||
+    if [[ $variant = SukiSU-Nova && $origin == */SukiSU-Ultra/SukiSU-Ultra ]]; then origin="https://github.com/$repo"; fi
+    if [[ $origin != */"$repo" || ! -e "$src/.git" || ( ! -s "$src/kernel/Kbuild" && ! -s "$src/kernel/Makefile" ) ]] ||
        [ "$(git -C "$src" branch --show-current)" != "$branch" ] ||
        [ "$(git -C "$src" rev-parse --is-shallow-repository)" != false ] ||
        ! grep -qE '^(menuconfig|config) KSU$' "$src/kernel/Kconfig"; then
         log_error "$(txt 'KernelSU 源码、分支或历史不匹配，请使用干净的源码目录' 'KernelSU source, branch or history mismatch; use a clean tree'): $src"
         return 1
     fi
-    count=$(git -C "$src" rev-list --count HEAD) || return 1
-    version=$((30000 + count))
-    if [ "$variant" = BakaSU ]; then version=$((version + 700)); fi
+    version=$(ksu_source_version "$src" "$variant") || return 1
+    BUILD_CFG[ksu_commit]=$(git -C "$src" rev-parse HEAD) || return 1
+    BUILD_CFG[ksu_calculated]="$version"
+    build_event dependencies "${repo##*/}.git" "${BUILD_CFG[ksu_commit]}"
     if [ ! -e "$drivers/kernelsu" ]; then
         ln -srT "$src/kernel" "$drivers/kernelsu" || return 1
     fi
@@ -84,16 +93,21 @@ apply_kernelsu() {
 # 预检同时识别已应用的补丁；不接受 patch 自动反向或只成功部分 hunk。
 apply_checked_patch() {
     local file="$1" log="${run_dir:-}"; shift
-    [ -s "$file" ] || { log_error "$(txt '缺少补丁' 'Missing patch'): $file"; return 1; }
+    [ -s "$file" ] || { build_event patches "${file##*/}" missing; log_error "$(txt '缺少补丁' 'Missing patch'): $file"; return 1; }
     if patch --batch --forward --dry-run -p1 "$@" < "$file" >/dev/null 2>&1; then
-        patch --batch --forward --no-backup-if-mismatch -p1 "$@" < "$file" && return 0
+        if patch --batch --forward --no-backup-if-mismatch -p1 "$@" < "$file"; then
+            build_event patches "${file##*/}" applied
+            return 0
+        fi
     elif patch --force --reverse --dry-run -p1 "$@" < "$file" >/dev/null 2>&1; then
         log_info "$(txt '补丁已存在' 'Patch already applied'): ${file##*/}"
+        build_event patches "${file##*/}" already_applied
         return 0
     else
         patch --batch --forward --dry-run -p1 "$@" < "$file" || true
     fi
     log_error "$(txt '补丁冲突' 'Patch conflict'): ${file##*/}"
+    build_event patches "${file##*/}" conflict
     if [ -n "$log" ]; then
         mkdir -p "$log/patch-rejects" && cp "$file" "$log/patch-rejects/"
     fi
@@ -407,6 +421,7 @@ apply_erofs_lz4_margin() {
     local pattern='LZ4_DECOMPRESS_INPLACE_MARGIN\((inlen|inputsize|rq->inputsize)\)'
     if [ ! -f "$file" ]; then
         log_warn "$(txt "未找到 EROFS 解压器，跳过 LZ4 兼容修复" "EROFS decompressor not found; skipping LZ4 compatibility fix")"
+        build_event patches erofs_lz4_margin skipped
         return 0
     fi
     mapfile -t calls < <(grep -n '^[^#*/]*\bLZ4_DECOMPRESS_INPLACE_MARGIN(' "$file")
@@ -417,8 +432,9 @@ apply_erofs_lz4_margin() {
     margin="${BASH_REMATCH[0]}"
     size="${BASH_REMATCH[1]}"
     required="max_t(unsigned int, $margin, ($size >> 8) + 65)"
-    [[ ${calls[0]} == *"$required"* ]] && return 0
+    if [[ ${calls[0]} == *"$required"* ]]; then build_event patches erofs_lz4_margin already_applied; return 0; fi
     line="${calls[0]%%:*}"
     sed -i "${line}s/$margin/$required/" "$file" || return 1
+    build_event patches erofs_lz4_margin applied
     log_info "$(txt "已提高 EROFS LZ4 原地解压余量下限" "Raised the EROFS LZ4 in-place decompression margin")"
 }
