@@ -30,6 +30,7 @@ register_driver() {
 ksu_repo() {
     case "$1" in
         BakaSU|ReSukiSU) echo Baka-SU/BakaSU ;;
+        SukiSU-Nova) echo SukiSU-Nova/SukiSU-Nova ;;
         Official) echo tiann/KernelSU ;;
         *) log_error "$(txt '未知 KernelSU 变体' 'Unknown KernelSU variant'): $1"; return 1 ;;
     esac
@@ -45,33 +46,37 @@ ksu_branch_name() {
 
 kpm_available() {
     local root="${BUILD_CFG[kernel_source]}"
-    [[ ${BUILD_CFG[ksu_variant]} == BakaSU && -n "$root" && -d "$root/KernelSU/kernel" ]] || return 1
+    case "${BUILD_CFG[ksu_variant]}" in BakaSU|SukiSU-Nova) ;; *) return 1 ;; esac
+    # 源码包尚未解压时允许预选 Nova 的 KPM；集成后再按 Kconfig 确认。
+    if [[ -z $root || ! -d $root/KernelSU/kernel ]]; then
+        [[ ${BUILD_CFG[ksu_variant]} == SukiSU-Nova ]]
+        return
+    fi
     grep -rqsE --include='Kconfig*' '^[[:space:]]*(menuconfig|config)[[:space:]]+KPM([[:space:]]|$)' "$root/KernelSU/kernel"
 }
 
 # 直接检出选定的分支。上游 setup.sh 在 checkout 失败时会回退到默认分支。
 apply_kernelsu() {
-    local root="$1" variant="$2" repo branch origin count version
+    local root="$1" variant="$2" repo branch origin version clone_args=(--single-branch)
     local src="$root/KernelSU" drivers="$root/common/drivers"
     repo=$(ksu_repo "$variant") || return 1
     branch=$(ksu_branch_name "$3") || return 1
     log_step "$(txt '集成 KernelSU' 'Integrate KernelSU'): $repo ($branch)"
     if [ ! -e "$src" ]; then
-        git_clone "https://github.com/$repo.git" "$src" --branch "$branch" --single-branch || return 1
+        if [[ $variant == SukiSU-Nova && $branch == dev ]]; then clone_args=(); fi
+        git_clone "https://github.com/$repo.git" "$src" --branch "$branch" "${clone_args[@]}" || return 1
     fi
     origin=$(git -C "$src" remote get-url origin) || return 1
     origin="${origin%.git}"
     if [[ $variant = BakaSU && $origin == */ReSukiSU/ReSukiSU ]]; then origin="https://github.com/$repo"; fi
-    if [[ $origin != */"$repo" || ! -e "$src/.git" || ! -s "$src/kernel/Kbuild" ]] ||
+    if [[ $origin != */"$repo" || ! -e "$src/.git" || ( ! -s "$src/kernel/Kbuild" && ! -s "$src/kernel/Makefile" ) ]] ||
        [ "$(git -C "$src" branch --show-current)" != "$branch" ] ||
        [ "$(git -C "$src" rev-parse --is-shallow-repository)" != false ] ||
        ! grep -qE '^(menuconfig|config) KSU$' "$src/kernel/Kconfig"; then
         log_error "$(txt 'KernelSU 源码、分支或历史不匹配，请使用干净的源码目录' 'KernelSU source, branch or history mismatch; use a clean tree'): $src"
         return 1
     fi
-    count=$(git -C "$src" rev-list --count HEAD) || return 1
-    version=$((30000 + count))
-    if [ "$variant" = BakaSU ]; then version=$((version + 700)); fi
+    version=$(ksu_source_version "$src" "$variant") || return 1
     if [ ! -e "$drivers/kernelsu" ]; then
         ln -srT "$src/kernel" "$drivers/kernelsu" || return 1
     fi

@@ -179,6 +179,41 @@ esac
         self.cli()
         self.assertEqual(script.read_text(), original)
 
+    def test_nova_dev_uses_main_count_and_build_version(self):
+        self.options.update(KSU_VARIANT='SukiSU-Ultra', KSU_BRANCH='Dev', USE_KPM='disabled')
+        drivers = self.src / 'common/drivers'
+        drivers.mkdir()
+        (drivers / 'Kconfig').write_text('menu "Device Drivers"\nendmenu\n')
+        (drivers / 'Makefile').touch()
+        nova = self.src / 'KernelSU'
+        (nova / '.git').mkdir(parents=True)
+        (nova / 'kernel/kbuild-config').mkdir(parents=True)
+        (nova / 'kernel/Kbuild').write_text('include kbuild-config/version.mk\n')
+        (nova / 'kernel/kbuild-config/version.mk').write_text(
+            'VERSION_BASE := 30000\nVERSION_OFFSET := 996\n'
+            'KSU_VERSION := $(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET))\n')
+        (nova / 'kernel/Kconfig').write_text('config KSU\nconfig KPM\n    default y\n')
+        git = self.home / 'bin/git'
+        git.write_text(git.read_text().replace('if [[ $1 == clone', '''
+if [[ $1 == -C ]]; then
+    case "$3" in
+        remote) echo https://github.com/SukiSU-Nova/SukiSU-Nova.git ;;
+        branch) echo dev ;;
+        rev-parse) echo false ;;
+        show-ref) exit 1 ;;
+        rev-list) test "$5" = origin/main; echo 4202 ;;
+    esac
+elif [[ $1 == clone''', 1))
+        with (self.src / 'tools/bazel').open('a') as f:
+            f.write('echo "-- SukiSU version: 35200 [v3.0.0]"\n')
+        self.assertIn('35198', self.cli())
+        self.assertTrue((self.out / 'android16-6.12.81-SukiSU-Nova(35200)-AnyKernel3.zip').exists())
+        fragment = self.defconfig.with_name('ksu.fragment')
+        self.assertIn('CONFIG_KPM=n', fragment.read_text())
+        self.options['USE_KPM'] = 'enabled'
+        self.cli()
+        self.assertIn('CONFIG_KPM=y', fragment.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

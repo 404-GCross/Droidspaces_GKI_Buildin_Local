@@ -134,6 +134,7 @@ normalize_build_config() {
         [ "${BUILD_CFG[droidspaces]}" = off ] || BUILD_CFG[cve_2026_43499_patch]=true
     fi
     if [ "${BUILD_CFG[ksu_variant]}" = ReSukiSU ]; then BUILD_CFG[ksu_variant]=BakaSU; fi
+    case "${BUILD_CFG[ksu_variant]}" in SukiSU|SukiSU-Ultra) BUILD_CFG[ksu_variant]=SukiSU-Nova ;; esac
     if [[ ${BUILD_CFG[use_kpm]} != disabled* ]] && ! kpm_available; then
         log_warn "$(txt '所选内核未声明 KPM，已关闭旧配置中的 KPM' 'KPM is not supported by the selected source; disabling saved option')"
         BUILD_CFG[use_kpm]=disabled
@@ -549,14 +550,15 @@ config_kernelsu() {
     echo -e "${CYAN}${BOLD}═══ KernelSU $(txt "配置" "Configuration") ═══${NC}"
     echo ""
 
-    local variants=("None ($(txt "纯GKI内核/无root" "pure GKI/no root"))" "BakaSU ($(txt "原 ReSukiSU" "formerly ReSukiSU"))" "Official ($(txt "KernelSU官方" "official KernelSU"))")
+    local variants=("None ($(txt '纯GKI内核/无root' 'pure GKI/no root'))" "BakaSU ($(txt '原 ReSukiSU' 'formerly ReSukiSU'))" 'SukiSU-Nova' "Official ($(txt 'KernelSU官方' 'official KernelSU'))")
     local result=$(select_option "$(txt "选择 KernelSU 变体:" "Select KernelSU variant:")" "${variants[@]}")
     local idx="${result%%$'\t'*}"
 
     case $idx in
         0) BUILD_CFG[ksu_variant]="None" ;;
         1) BUILD_CFG[ksu_variant]="BakaSU" ;;
-        2) BUILD_CFG[ksu_variant]="Official" ;;
+        2) BUILD_CFG[ksu_variant]="SukiSU-Nova" ;;
+        3) BUILD_CFG[ksu_variant]="Official" ;;
     esac
 
     # None = 纯 GKI，不需要选择分支
@@ -676,7 +678,7 @@ config_features() {
     # 只有已选源码实际提供 CONFIG_KPM 时才允许配置。
     if ! kpm_available; then
         BUILD_CFG[use_kpm]="disabled"
-        echo -e "  KPM: ${RED}$(txt "不可用（需要声明 KPM 的 BakaSU 源码）" "Unavailable (requires BakaSU sources declaring KPM)")${NC}"
+        echo -e "  KPM: ${RED}$(txt '不可用（需要声明 KPM 的源码）' 'Unavailable (KPM not declared)')${NC}"
     else
         local kpm_opts=("$(txt "disabled (关闭)" "Disabled")" "$(txt "enabled (开启)" "Enabled")")
         local kpm_result=$(select_option "KPM $(txt "功能:" "feature:")" "${kpm_opts[@]}")

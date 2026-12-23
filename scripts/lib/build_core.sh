@@ -247,12 +247,13 @@ run_build() {
         set_kernel_option "$defconfig" CONFIG_MODULE_SIG n || return 1
     fi
 
-    if [[ "$use_kpm" == enabled* ]]; then
-        if ! kpm_available; then
-            log_error "$(txt '当前源码不支持 KPM' 'KPM is unavailable in these sources')"
-            return 1
-        fi
-        set_kernel_option "$defconfig" CONFIG_KPM y || return 1
+    if kpm_available; then
+        local kpm_value=n
+        [[ $use_kpm != enabled* ]] || kpm_value=y
+        set_kernel_option "$defconfig" CONFIG_KPM "$kpm_value" || return 1
+    elif [[ $use_kpm == enabled* ]]; then
+        log_error "$(txt '当前源码不支持 KPM' 'KPM is unavailable in these sources')"
+        return 1
     fi
 
     # BakaSU + 特定版本 KALLSYMS 修复
@@ -378,13 +379,13 @@ run_build() {
         { [ "$kernel_ver" = "6.12" ] || [ "$kernel_ver" = "6.18" ]; } && lto_flag="--lto=none"
 
         cd "$work_kernel" || return 1
-        tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast "$lto_flag" $frag_flag //common:kernel_aarch64_dist -- --dist_dir="$dist" || {
+        tools/bazel run --disk_cache="$HOME/.cache/bazel" --config=fast "$lto_flag" $frag_flag //common:kernel_aarch64_dist -- --dist_dir="$dist" 2>&1 | tee "$stage/compiler.log" || {
             log_error "$(txt "Bazel 编译失败" "Bazel build failed")"
             return 1
         }
     elif [ -f "build/build.sh" ]; then
         log_info "$(txt "使用 build.sh 编译..." "Building with build.sh...")"
-        DIST_DIR="$dist" LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || {
+        DIST_DIR="$dist" LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" 2>&1 | tee "$stage/compiler.log" || {
             log_error "$(txt "内核编译失败" "Kernel build failed")"
             return 1
         }
@@ -411,6 +412,7 @@ run_build() {
     else
         [ "$ksu_variant" != Official ] || tag=KernelSU
         ksu_ver=$(cat "$work_kernel/KernelSU/.ksu_version") || return 1
+        ksu_ver=$(ksu_build_version "$ksu_ver" "$stage/compiler.log") || return 1
         [[ "$ksu_ver" =~ ^[0-9]+$ ]] || return 1
         tag+="($ksu_ver)"
     fi
