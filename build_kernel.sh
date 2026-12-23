@@ -38,6 +38,8 @@ show_help() {
 
 # --- 保存配置 ---
 save_config() {
+    local kernel_source="${BUILD_CFG[kernel_source]}"
+    if [ -n "${BUILD_CFG[kernel_source_tarball]}" ]; then kernel_source=""; fi
     cat > "$BUILD_CONFIG_FILE" << EOF
 # GKI 编译配置 - $(date)
 APP_LANG="${APP_LANG:-zh}"
@@ -48,21 +50,18 @@ OS_PATCH_LEVEL="${BUILD_CFG[os_patch_level]}"
 REVISION="${BUILD_CFG[revision]}"
 KSU_VARIANT="${BUILD_CFG[ksu_variant]}"
 KSU_BRANCH="${BUILD_CFG[ksu_branch]}"
-CUSTOM_VERSION="${BUILD_CFG[custom_version]}"
-BUILD_TIME="${BUILD_CFG[build_time]}"
+CUSTOM_VERSION=$(printf '%q' "${BUILD_CFG[custom_version]}")
+BUILD_TIME=$(printf '%q' "${BUILD_CFG[build_time]}")
 USE_ZRAM="${BUILD_CFG[use_zram]}"
 USE_KPM="${BUILD_CFG[use_kpm]}"
 USE_REKERNEL="${BUILD_CFG[use_rekernel]}"
 CVE_2026_43499_PATCH="${BUILD_CFG[cve_2026_43499_patch]:-false}"
+CVE_AUTO="${BUILD_CFG[cve_auto]}"
 DROIDSPACES="${BUILD_CFG[droidspaces]}"
-# 如果有压缩包，kernel_source 由解压自动管理，不持久化
-if [ -z "${BUILD_CFG[kernel_source_tarball]:-}" ]; then
-    KERNEL_SOURCE="${BUILD_CFG[kernel_source]}"
-else
-    KERNEL_SOURCE=""
-fi
-KERNEL_SOURCE_TARBALL="${BUILD_CFG[kernel_source_tarball]:-}"
-OUTPUT_DIR="${BUILD_CFG[output_dir]}"
+DROIDSPACES_NTSYNC="${BUILD_CFG[droidspaces_ntsync]}"
+KERNEL_SOURCE=$(printf '%q' "$kernel_source")
+KERNEL_SOURCE_TARBALL=$(printf '%q' "${BUILD_CFG[kernel_source_tarball]}")
+OUTPUT_DIR=$(printf '%q' "${BUILD_CFG[output_dir]}")
 PACKAGE_BOOT="${BUILD_CFG[package_boot]}"
 EOF
     CONFIG_DIRTY=false
@@ -90,15 +89,54 @@ load_config() {
         BUILD_CFG[use_zram]="${USE_ZRAM:-false}"
         BUILD_CFG[use_kpm]="${USE_KPM:-disabled}"
         BUILD_CFG[use_rekernel]="${USE_REKERNEL:-false}"
-        BUILD_CFG[cve_2026_43499_patch]="${CVE_2026_43499_PATCH:-false}"
+        # dev 旧配置使用 USE_CVE；新旧配置共用 main 的修复链。
+        BUILD_CFG[cve_2026_43499_patch]="${CVE_2026_43499_PATCH:-${USE_CVE:-false}}"
         BUILD_CFG[droidspaces]="${DROIDSPACES:-off}"
+        BUILD_CFG[cve_auto]="${CVE_AUTO:-false}"
+        BUILD_CFG[droidspaces_ntsync]="${DROIDSPACES_NTSYNC:-false}"
+        if [ -z "${DROIDSPACES_NTSYNC:-}" ] && [ "${BUILD_CFG[droidspaces]}" != off ]; then
+            BUILD_CFG[droidspaces_ntsync]=true
+        fi
         BUILD_CFG[kernel_source]="${KERNEL_SOURCE:-}"
         BUILD_CFG[kernel_source_tarball]="${KERNEL_SOURCE_TARBALL:-}"
-        BUILD_CFG[output_dir]="${OUTPUT_DIR:-$PROJECT_ROOT/build/out}"
+        if [ -n "${BUILD_CFG[kernel_source_tarball]}" ]; then
+            # 旧配置可能将日期或 -lts 一并写入 SUB_LEVEL。
+            _select_kernel_archive "${BUILD_CFG[kernel_source_tarball]}" restore || return 1
+        fi
+        # 空值由 run_build 按版本生成目录，快速构建也要沿用同一位置。
+        BUILD_CFG[output_dir]="${OUTPUT_DIR:-}"
         BUILD_CFG[package_boot]="${PACKAGE_BOOT:-true}"
+        normalize_build_config
         return 0
     fi
     return 1
+}
+
+# 切换源码、载入历史配置和快速编译都使用同一组约束。
+normalize_build_config() {
+    local old_slot="${BUILD_CFG[droidspaces]}"
+    case "${BUILD_CFG[kernel_version]}" in
+        6.12|6.18)
+            [ "$old_slot" = off ] || BUILD_CFG[droidspaces]=on
+            if [ "${BUILD_CFG[use_zram]}" = true ]; then
+                log_warn "$(txt '6.12/6.18 暂不支持 ZRAM 增强，已关闭' 'ZRAM enhancement disabled for 6.12/6.18')"
+                BUILD_CFG[use_zram]=false
+            fi ;;
+        5.10|5.15|6.1|6.6)
+            case "$old_slot" in off|678|123|345) ;; *) BUILD_CFG[droidspaces]=678 ;; esac ;;
+    esac
+    if [ "$old_slot" != "${BUILD_CFG[droidspaces]}" ]; then
+        log_warn "$(txt '已匹配当前内核的 Droidspaces 槽位' 'Adjusted Droidspaces slot for this kernel'): $old_slot → ${BUILD_CFG[droidspaces]}"
+    fi
+    if [ "${BUILD_CFG[cve_auto]}" = true ]; then
+        BUILD_CFG[cve_2026_43499_patch]=false
+        [ "${BUILD_CFG[droidspaces]}" = off ] || BUILD_CFG[cve_2026_43499_patch]=true
+    fi
+    if [ "${BUILD_CFG[ksu_variant]}" = ReSukiSU ]; then BUILD_CFG[ksu_variant]=BakaSU; fi
+    if [[ ${BUILD_CFG[use_kpm]} != disabled* ]] && ! kpm_available; then
+        log_warn "$(txt '所选内核未声明 KPM，已关闭旧配置中的 KPM' 'KPM is not supported by the selected source; disabling saved option')"
+        BUILD_CFG[use_kpm]=disabled
+    fi
 }
 
 config_language() {
@@ -220,24 +258,27 @@ _speedtest_single() {
 _lookup_os_patch_level() {
     local key="${BUILD_CFG[android_version]}-${BUILD_CFG[kernel_version]}"
     local data="${KERNEL_VERSIONS[$key]:-}"
+    local explicit_patch="${1:-}" wanted="${BUILD_CFG[sub_level]}"
 
-    BUILD_CFG[os_patch_level]=""
+    BUILD_CFG[os_patch_level]="$explicit_patch"
     BUILD_CFG[revision]=""
-
-    [ -z "$data" ] && return
+    if [ "$explicit_patch" = lts ]; then wanted=X; fi
 
     local label sub patch rev
     while IFS='|' read -r label sub patch rev; do
         [ -z "$sub" ] && continue
-        if [ "$sub" = "${BUILD_CFG[sub_level]}" ]; then
-            [ -n "$patch" ] && BUILD_CFG[os_patch_level]="$patch"
-            [ -n "$rev" ] && BUILD_CFG[revision]="$rev"
+        if [ "$sub" = "$wanted" ]; then
+            # 同一子版本可能有多个月度包，不能套用其他月份的 revision。
+            if [ -z "$explicit_patch" ] || [ "$explicit_patch" = "$patch" ]; then
+                BUILD_CFG[os_patch_level]="$patch"
+                BUILD_CFG[revision]="$rev"
+            fi
             return 0
         fi
     done <<< "$data" || true
+    [ -z "$explicit_patch" ] || return 0
 
-    # GKI-Kernel-Source_Fetch resolves X/LTS to the real sublevel before printing
-    # the target version, e.g. android16-6.12-92. Map that back to the X row.
+    # 部分旧下载脚本只输出解析后的 LTS 数字，没有 -lts 后缀。
     local lts_regex='lts[[:space:]]*->[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)'
     while IFS='|' read -r label sub patch rev; do
         [ -z "$label" ] && continue
@@ -253,16 +294,42 @@ _lookup_os_patch_level() {
     done <<< "$data" || true
 }
 
+# 旧包只有子版本号，完整包还带有安全补丁月份或 lts。
+KERNEL_ID_PATTERN='^(android[0-9]+)-([0-9]+\.[0-9]+)-([0-9]+|X)(-(lts|[0-9]{4}-(0[1-9]|1[0-2])))?$'
+
+_kernel_archive_id() {
+    local name="${1##*/}" id key
+    [[ "$name" =~ ^kernel-(full-)?source-(.+)\.tar\.(gz|zst)$ ]] || return 1
+    id="${BASH_REMATCH[2]}"
+    [[ "$id" =~ $KERNEL_ID_PATTERN ]] || return 1
+    key="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+    [[ -n "${KERNEL_VERSIONS[$key]:-}" ]] || return 1
+    printf '%s\n' "$id"
+}
+
 _set_kernel_version_from_id() {
-    local version_id="$1"
-    if [[ "$version_id" =~ ^(android[0-9]+)-([0-9]+\.[0-9]+)-(.+)$ ]]; then
-        BUILD_CFG[android_version]="${BASH_REMATCH[1]}"
-        BUILD_CFG[kernel_version]="${BASH_REMATCH[2]}"
-        BUILD_CFG[sub_level]="${BASH_REMATCH[3]}"
-        _lookup_os_patch_level
-        return 0
+    [[ "$1" =~ $KERNEL_ID_PATTERN ]] || return 1
+    BUILD_CFG[android_version]="${BASH_REMATCH[1]}"
+    BUILD_CFG[kernel_version]="${BASH_REMATCH[2]}"
+    BUILD_CFG[sub_level]="${BASH_REMATCH[3]}"
+    _lookup_os_patch_level "${BASH_REMATCH[5]:-}"
+    normalize_build_config
+}
+
+_select_kernel_archive() {
+    local id saved_id="${BUILD_CFG[android_version]}-${BUILD_CFG[kernel_version]}-${BUILD_CFG[sub_level]}"
+    id=$(_kernel_archive_id "$1") || {
+        log_error "$(txt "无法识别源码包" "Unrecognized source archive"): $1"
+        return 1
+    }
+    BUILD_CFG[kernel_source_tarball]="$1"
+    BUILD_CFG[kernel_source]=""
+    # 旧 .tar.gz 不带月份，数字可能与月度版本重合；显式后缀优先。
+    if [[ ${2:-} == restore && ${BUILD_CFG[os_patch_level]} == lts &&
+          ( "$id" == "$saved_id" || ( $saved_id == "${id%-*}-X" && $id =~ -[0-9]+$ ) ) ]]; then
+        id+="-lts"
     fi
-    return 1
+    _set_kernel_version_from_id "$id" || return 1
 }
 
 # 获取内核源码 (远程脚本)
@@ -278,78 +345,44 @@ fetch_kernel_source() {
     log_info "$(txt "脚本地址" "Script URL"): $actual_url"
     log_info "$(txt "拉取脚本语言" "Fetch script language"): ${APP_LANG:-zh}"
 
-    mkdir -p "$HOME/kernel-sources"
-    cd "$HOME"
-
-    local tmp_out="/tmp/fetch_kernel_output.log"
-    local ret=0
-    SCRIPT_LANG="${APP_LANG:-zh}" bash <(curl -LSs "$actual_url") 2>&1 | tee "$tmp_out" || ret=${PIPESTATUS[0]}
-    ret=${ret:-${PIPESTATUS[0]}}
-
-    if [ $ret -ne 0 ]; then
-        log_error "$(txt "内核源码获取失败" "Kernel source fetch failed") ($(txt "退出码" "exit code"): $ret)"
-        rm -f "$tmp_out"
+    local tmp_dir clean_output version_line source_path archive_path
+    mkdir -p "$HOME/kernel-sources" || return 1
+    tmp_dir=$(mktemp -d) || return 1
+    if ! curl -fsSL --retry 3 -o "$tmp_dir/fetch.sh" "$actual_url" ||
+       ! (cd "$HOME" && SCRIPT_LANG="${APP_LANG:-zh}" OUTPUT_DIR="$HOME/kernel-sources" bash "$tmp_dir/fetch.sh") 2>&1 | tee "$tmp_dir/output"; then
+        log_error "$(txt "内核源码获取失败" "Kernel source fetch failed")"
+        rm -rf -- "$tmp_dir"
         return 1
     fi
+    clean_output=$(sed 's/\x1b\[[0-9;]*m//g; s/\r$//' "$tmp_dir/output")
+    rm -rf -- "$tmp_dir"
+    version_line=$(sed -nE 's/^.*(目标版本：|Target version:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
+    source_path=$(sed -nE 's/^[[:space:]]*(源码路径：|Source path:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
+    archive_path=$(sed -nE 's/^[[:space:]]*(压缩包路径：|Archive path:)[[:space:]]*//p' <<< "$clean_output" | tail -1)
 
-    log_info "$(txt "内核源码获取完成" "Kernel source fetch completed")"
-
-    # 从脚本输出中解析版本号 (格式: "目标版本：android12-5.10-246" / "Target version: android12-5.10-246")
-    # 先去除 ANSI 转义码再解析，否则颜色码会导致行首匹配失败
-    local clean_output
-    clean_output=$(sed 's/\x1b\[[0-9;]*m//g' "$tmp_out")
-    local version_line=$(printf '%s\n' "$clean_output" | sed -n -E 's/^.*(目标版本：|Target version:)[[:space:]]*//p' | tail -1)
-    if [ -n "$version_line" ]; then
-        if _set_kernel_version_from_id "$version_line"; then
-            log_info "$(txt "已自动设置内核版本" "Auto-detected kernel version"): ${BUILD_CFG[android_version]}-${BUILD_CFG[kernel_version]}-${BUILD_CFG[sub_level]}"
-        fi
-    fi
-
-    # 从脚本输出中解析源码路径/压缩包路径。
-    # no-extract 脚本默认只输出压缩包路径，英文界面输出 Source/Archive path。
-    local source_path=$(printf '%s\n' "$clean_output" | sed -n -E 's/^(源码路径：|Source path:)[[:space:]]*//p' | tail -1)
-    local archive_path=$(printf '%s\n' "$clean_output" | sed -n -E 's/^(压缩包路径：|Archive path:)[[:space:]]*//p' | tail -1)
-    rm -f "$tmp_out"
-
-    if [ -n "$archive_path" ] && [ -f "$archive_path" ]; then
-        BUILD_CFG[kernel_source_tarball]="$archive_path"
-        BUILD_CFG[kernel_source]=""
-        local archive_name=$(basename "$archive_path")
-        if [[ "$archive_name" =~ ^kernel-source-(android[0-9]+-[0-9]+\.[0-9]+-.+)\.tar\.gz$ ]]; then
-            _set_kernel_version_from_id "${BASH_REMATCH[1]}" || true
-        fi
-        log_info "$(txt "已自动设置内核源码包" "Auto-detected kernel source archive"): $(basename "$archive_path")"
-    elif [ -n "$source_path" ] && [ -d "$source_path" ]; then
+    if [ -n "$source_path" ] && [ -d "$source_path/common" ]; then
         BUILD_CFG[kernel_source]="$source_path"
         BUILD_CFG[kernel_source_tarball]=""
-        log_info "$(txt "已自动设置内核源码路径" "Auto-detected kernel source path"): ${BUILD_CFG[kernel_source]}"
-    elif [ -z "${BUILD_CFG[kernel_source]}" ] && [ -d "$PROJECT_ROOT/GKI-Kernel-Source" ]; then
-        BUILD_CFG[kernel_source]="$PROJECT_ROOT/GKI-Kernel-Source"
-        log_info "$(txt "已自动设置内核源码路径" "Auto-detected kernel source path"): ${BUILD_CFG[kernel_source]}"
-    else
-        log_warn "$(txt "未能自动检测源码路径，请手动设置" "Could not auto-detect the source path; please set it manually")"
+        _set_kernel_version_from_id "$version_line" || return 1
+        log_info "$(txt "已自动设置内核源码路径" "Auto-detected kernel source path"): $source_path"
+        return 0
     fi
 
-    # 扫描 kernel-sources/ 中的压缩包，自动设置
-    shopt -s nullglob
-    local tarballs=("$HOME/kernel-sources"/*.tar.gz)
-    shopt -u nullglob
-    if [ -z "${BUILD_CFG[kernel_source_tarball]:-}" ] && [ ${#tarballs[@]} -gt 0 ] && [ -n "${BUILD_CFG[android_version]}" ]; then
-        local version_pattern="${BUILD_CFG[android_version]}-${BUILD_CFG[kernel_version]}-${BUILD_CFG[sub_level]}"
-        local matched=""
-        for t in "${tarballs[@]}"; do
-            local name=$(basename "$t")
-            if [[ "$name" =~ ^kernel-source-(android[0-9]+)-([0-9]+\.[0-9]+)-(.+)\.tar\.gz$ ]]; then
-                if [ "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" = "$version_pattern" ]; then
-                    matched="$t"
-                    break
-                fi
-            fi
+    # 兼容仅输出目标版本的旧脚本；绝不回退到目录中其他版本的包。
+    if [ -z "$archive_path" ] && [[ "$version_line" =~ $KERNEL_ID_PATTERN ]]; then
+        local candidate
+        for candidate in "$HOME/kernel-sources"/kernel-{full-,}source-"$version_line".tar.{zst,gz}; do
+            [ -f "$candidate" ] || continue
+            archive_path="$candidate"
+            break
         done
-        [ -z "$matched" ] && matched="${tarballs[0]}"
-        BUILD_CFG[kernel_source_tarball]="$matched"
-        log_info "$(txt "已自动设置内核源码包" "Auto-detected kernel source archive"): $(basename "$matched")"
     fi
+    if [ ! -f "$archive_path" ]; then
+        log_error "$(txt "未找到下载的源码包，请手动选择" "Downloaded archive not found; select it manually"): $version_line"
+        return 1
+    fi
+    _select_kernel_archive "$archive_path" || return 1
+    log_info "$(txt "已自动设置内核源码包" "Auto-detected kernel source archive"): ${archive_path##*/}"
 }
 
 # 内核源码路径选择
@@ -364,6 +397,7 @@ config_kernel_source() {
     if [ -d "$src/common" ]; then
         BUILD_CFG[kernel_source]=$(get_abs_path "$src")
         BUILD_CFG[kernel_source_tarball]=""  # 手动路径，编译时跳过解压
+        normalize_build_config
         log_info "$(txt "已选择 GKI 源码" "Selected GKI source"): ${BUILD_CFG[kernel_source]}"
     else
         log_error "$(txt "目录中未找到 common/ 子目录，不是有效的 GKI 源码目录" "common/ was not found; this is not a valid GKI source directory")"
@@ -373,7 +407,7 @@ config_kernel_source() {
 }
 
 # ================================================================
-# 预定义内核版本组合 (对齐 GKI-Kernel-Source_Fetch 的 fetch_kernel_source_no-extract.sh)
+# X 对齐下载脚本固定的 Release，* 表示需自行提供源码的版本。
 # 格式: "显示名|sub_level|os_patch_level|revision"
 # ================================================================
 
@@ -411,7 +445,7 @@ KERNEL_VERSIONS["android12-5.10"]="
 5.10.237 (2025-06 r1)|237|2025-06|r1
 5.10.240 (2025-09 r1)|240|2025-09|r1
 5.10.246 (2025-12 r1)|246|2025-12|r1
-5.10.256 (2026-07)|256|2026-07|
+5.10.256 (2026-07) *|256|2026-07|
 5.10.X   (lts -> 5.10.264)|X|lts|r1
 "
 
@@ -437,7 +471,7 @@ KERNEL_VERSIONS["android13-5.15"]="
 5.15.185 (2025-07)|185|2025-07|
 5.15.189 (2025-09)|189|2025-09|
 5.15.194 (2025-12)|194|2025-12|
-5.15.207 (2026-07)|207|2026-07|
+5.15.207 (2026-07) *|207|2026-07|
 5.15.X   (lts -> 5.15.211)|X|lts|
 "
 
@@ -466,7 +500,9 @@ KERNEL_VERSIONS["android14-6.1"]="
 6.1.157 (2025-12)|157|2025-12|
 6.1.162 (2026-03)|162|2026-03|
 6.1.172 (2026-06)|172|2026-06|
-6.1.173 (2026-07)|173|2026-07|
+6.1.173 (2026-07) *|173|2026-07|
+6.1.176 (2026-09) *|176|2026-09|
+6.1.182 (2026-12) *|182|2026-12|
 6.1.X   (lts -> 6.1.176)|X|lts|
 "
 
@@ -487,6 +523,7 @@ KERNEL_VERSIONS["android15-6.6"]="
 6.6.118 (2026-01)|118|2026-01|
 6.6.127 (2026-04)|127|2026-04|
 6.6.139 (2026-07)|139|2026-07|
+6.6.143 (2026-10) *|143|2026-10|
 6.6.X   (lts -> 6.6.142)|X|lts|
 "
 
@@ -498,17 +535,25 @@ KERNEL_VERSIONS["android16-6.12"]="
 6.12.58 (2025-12)|58|2025-12|
 6.12.69 (2026-03)|69|2026-03|
 6.12.81 (2026-06)|81|2026-06|
+6.12.92 (2026-09) *|92|2026-09|
+6.12.97 (2026-12) *|97|2026-12|
 6.12.X  (lts -> 6.12.92)|X|lts|
 "
 
 # Android 17 - 6.18
 KERNEL_VERSIONS["android17-6.18"]="
 6.18.21 (2026-06)|21|2026-06|
+6.18.32 (2026-09) *|32|2026-09|
+6.18.39 (2026-12) *|39|2026-12|
 6.18.X  (lts -> 6.18.32)|X|lts|
 "
 
 # 内核版本选择菜单
 config_kernel_version() {
+    if [ -n "${BUILD_CFG[kernel_source_tarball]:-}" ]; then
+        log_info "$(txt "版本由源码包自动确定，如需更换请选择其他源码" "Version detected from archive; select another source to change it")"
+        return 0
+    fi
     echo ""
     echo -e "${CYAN}${BOLD}═══ $(txt "内核版本选择" "Kernel Version Selection") ═══${NC}"
     echo ""
@@ -535,6 +580,7 @@ config_kernel_version() {
     # --- 选择子版本 (附带补丁级别) ---
     echo ""
     echo -e "${CYAN}$(txt "选择子版本号 (安全补丁级别已自动关联):" "Select sublevel (security patch level is linked automatically):")${NC}"
+    echo "$(txt "* 需自备源码；X 指下载仓库中的 LTS 快照" "* Local source required; X refers to the download repository's LTS snapshot")"
 
     local data="${KERNEL_VERSIONS[$key]}"
     local -a labels=()
@@ -556,6 +602,7 @@ config_kernel_version() {
     BUILD_CFG[sub_level]="${subs[$sub_idx]}"
     BUILD_CFG[os_patch_level]="${patches[$sub_idx]}"
     BUILD_CFG[revision]="${revs[$sub_idx]}"
+    normalize_build_config
 
     log_info "$(txt "内核" "Kernel"): ${kv}.${BUILD_CFG[sub_level]}  $(txt "补丁" "Patch"): ${BUILD_CFG[os_patch_level]}  $(txt "修订" "Revision"): ${BUILD_CFG[revision]:-$(txt "无" "none")}"
 }
@@ -566,13 +613,13 @@ config_kernelsu() {
     echo -e "${CYAN}${BOLD}═══ KernelSU $(txt "配置" "Configuration") ═══${NC}"
     echo ""
 
-    local variants=("None ($(txt "纯GKI内核/无root" "pure GKI/no root"))" "ReSukiSU ($(txt "推荐" "recommended"))" "Official ($(txt "KernelSU官方" "official KernelSU"))")
+    local variants=("None ($(txt "纯GKI内核/无root" "pure GKI/no root"))" "BakaSU ($(txt "原 ReSukiSU" "formerly ReSukiSU"))" "Official ($(txt "KernelSU官方" "official KernelSU"))")
     local result=$(select_option "$(txt "选择 KernelSU 变体:" "Select KernelSU variant:")" "${variants[@]}")
     local idx="${result%%$'\t'*}"
 
     case $idx in
         0) BUILD_CFG[ksu_variant]="None" ;;
-        1) BUILD_CFG[ksu_variant]="ReSukiSU" ;;
+        1) BUILD_CFG[ksu_variant]="BakaSU" ;;
         2) BUILD_CFG[ksu_variant]="Official" ;;
     esac
 
@@ -584,7 +631,7 @@ config_kernelsu() {
         return 0
     fi
 
-    local branches=("$(txt "Stable(标准)" "Stable")" "$(txt "Dev(开发)" "Dev")")
+    local branches=("$(txt "Stable(标准)" "Stable") → main" "$(txt "Dev(开发)" "Dev") → dev")
     local branch_result=$(select_option "$(txt "选择 KSU 分支:" "Select KSU branch:")" "${branches[@]}")
     idx="${branch_result%%$'\t'*}"
     case $idx in
@@ -592,6 +639,7 @@ config_kernelsu() {
         1) BUILD_CFG[ksu_branch]="Dev(开发)" ;;
     esac
 
+    normalize_build_config
     log_info "KernelSU: ${BUILD_CFG[ksu_variant]} / $(display_ksu_branch "${BUILD_CFG[ksu_branch]}")"
 }
 
@@ -622,9 +670,21 @@ config_droidspaces() {
     esac
     echo -e "  Droidspaces: ${GREEN}${BUILD_CFG[droidspaces]}${NC}"
 
+    normalize_build_config
     if [ "${BUILD_CFG[droidspaces]}" != "off" ]; then
-        BUILD_CFG[cve_2026_43499_patch]="true"
-        echo -e "  $(txt "CVE修复链" "CVE fix chain"): ${GREEN}$(txt "默认开启 (Droidspaces)" "Enabled by default (Droidspaces)")${NC}"
+        config_ntsync y
+        echo -e "  $(txt "CVE修复链" "CVE fix chain"): ${GREEN}$(status_bool "${BUILD_CFG[cve_2026_43499_patch]}")${NC}"
+    fi
+    CONFIG_DIRTY=true
+}
+
+config_ntsync() {
+    local default="${1:-n}"
+    [ "${BUILD_CFG[droidspaces_ntsync]}" != true ] || default=y
+    if confirm "$(txt '启用 NTSync 支持?' 'Enable NTSync support?')" "$default"; then
+        BUILD_CFG[droidspaces_ntsync]=true
+    else
+        BUILD_CFG[droidspaces_ntsync]=false
     fi
     CONFIG_DIRTY=true
 }
@@ -675,11 +735,12 @@ config_features() {
         BUILD_CFG[cve_2026_43499_patch]="false"
     fi
     echo -e "  $(txt "CVE修复链" "CVE fix chain"): ${GREEN}$(status_bool "${BUILD_CFG[cve_2026_43499_patch]}")${NC}"
+    BUILD_CFG[cve_auto]=false
 
-    # KPM — 仅在使用 KernelSU 时可选
-    if [ "${BUILD_CFG[ksu_variant]}" = "None" ]; then
+    # 只有已选源码实际提供 CONFIG_KPM 时才允许配置。
+    if ! kpm_available; then
         BUILD_CFG[use_kpm]="disabled"
-        echo -e "  KPM: ${RED}$(txt "不可用 (纯GKI内核)" "Unavailable (pure GKI)")${NC}"
+        echo -e "  KPM: ${RED}$(txt "不可用（需要声明 KPM 的 BakaSU 源码）" "Unavailable (requires BakaSU sources declaring KPM)")${NC}"
     else
         local kpm_opts=("$(txt "disabled (关闭)" "Disabled")" "$(txt "enabled (开启)" "Enabled")")
         local kpm_result=$(select_option "KPM $(txt "功能:" "feature:")" "${kpm_opts[@]}")
@@ -691,9 +752,7 @@ config_features() {
         echo -e "  KPM: ${GREEN}$(display_kpm "${BUILD_CFG[use_kpm]}")${NC}"
     fi
 
-    # 默认打包 AnyKernel3
-    BUILD_CFG[package_boot]="true"
-    echo -e "  $(txt "打包 AK3" "Package AK3"):   ${GREEN}$(status_bool true)${NC}"
+    echo -e "  $(txt "打包 AK3" "Package AK3"):   ${GREEN}$(status_bool "${BUILD_CFG[package_boot]}")${NC}"
 }
 
 # 可选配置
@@ -755,7 +814,8 @@ show_config_summary() {
     echo -e "    $(txt "CVE修复链" "CVE fix chain"):   $(status_bool "${BUILD_CFG[cve_2026_43499_patch]:-false}")"
     echo -e "    KPM:         $(display_kpm "${BUILD_CFG[use_kpm]}")"
     echo -e "    Droidspaces: ${BUILD_CFG[droidspaces]}"
-    echo -e "    $(txt "打包 AK3" "Package AK3"):     $(txt "默认开启" "Enabled by default")"
+    echo -e "    NTSync:      $(status_bool "${BUILD_CFG[droidspaces_ntsync]}")"
+    echo -e "    $(txt "打包 AK3" "Package AK3"):     $(status_bool "${BUILD_CFG[package_boot]}")"
     echo ""
     echo -e "  ${BOLD}$(txt "镜像源:" "Mirrors:")${NC}"
     echo -e "    GitHub:  ${GREEN}${CUSTOM_GITHUB_MIRROR:-$(txt "直连" "direct")}${NC}"
@@ -779,44 +839,26 @@ config_kernel_from_source_package() {
         return 1
     fi
 
-    shopt -s nullglob
-    local tarballs=("$src_dir"/*.tar.gz)
-    shopt -u nullglob
+    local tarballs=() labels=() t id
+    for t in "$src_dir"/kernel-*.tar.{zst,gz}; do
+        [ -f "$t" ] || continue
+        id=$(_kernel_archive_id "$t") || continue
+        tarballs+=("$t")
+        labels+=("$id (.tar.${t##*.})")
+    done
 
     if [ ${#tarballs[@]} -eq 0 ]; then
-        log_error "$(txt "未找到内核源码压缩包 (.tar.gz)" "No kernel source archive found (.tar.gz)")"
+        log_error "$(txt "未找到内核源码压缩包 (.tar.zst / .tar.gz)" "No kernel source archive found (.tar.zst / .tar.gz)")"
         log_info "$(txt "请先执行 '获取内核源码' 下载源码包" "Run 'Fetch Kernel Source' first to download source archives")"
         return 1
     fi
 
-    local labels=()
-    for t in "${tarballs[@]}"; do
-        local name=$(basename "$t")
-        if [[ "$name" =~ ^kernel-source-(android[0-9]+)-([0-9]+\.[0-9]+)-(.+)\.tar\.gz$ ]]; then
-            labels+=("${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}")
-        else
-            labels+=("$name")
-        fi
-    done
-
-    local result=$(select_option "$(txt "选择内核源码:" "Select kernel source:")" "${labels[@]}")
+    local result
+    result=$(select_option "$(txt "选择内核源码:" "Select kernel source:")" "${labels[@]}") || return 1
     local idx="${result%%$'\t'*}"
     local chosen="${tarballs[$idx]}"
-    local name=$(basename "$chosen")
-
-    # 解析版本号
-    if [[ "$name" =~ ^kernel-source-(android[0-9]+)-([0-9]+\.[0-9]+)-(.+)\.tar\.gz$ ]]; then
-        BUILD_CFG[android_version]="${BASH_REMATCH[1]}"
-        BUILD_CFG[kernel_version]="${BASH_REMATCH[2]}"
-        BUILD_CFG[sub_level]="${BASH_REMATCH[3]}"
-        BUILD_CFG[kernel_source_tarball]="$chosen"
-        _lookup_os_patch_level
-        log_info "$(txt "已识别内核版本" "Detected kernel version"): ${BUILD_CFG[android_version]}-${BUILD_CFG[kernel_version]}-${BUILD_CFG[sub_level]}"
-        log_info "$(txt "源码包" "Source archive"): $chosen ($(txt "将在编译时解压" "will be extracted during build"))"
-    else
-        log_warn "$(txt "无法从文件名识别内核版本" "Could not detect kernel version from filename"): $name"
-        log_info "$(txt "参考格式" "Expected format"): kernel-source-android17-6.18-21.tar.gz"
-    fi
+    _select_kernel_archive "$chosen" || return 1
+    log_info "$(txt "源码包" "Source archive"): $chosen ($(txt "将在编译时解压" "will be extracted during build"))"
 }
 
 # ================================================================
@@ -824,47 +866,66 @@ config_kernel_from_source_package() {
 # ================================================================
 extract_kernel_source_tarball() {
     local tarball="${BUILD_CFG[kernel_source_tarball]:-}"
-    [ -z "$tarball" ] && return 0
+    local dest="$1" root="$1" compression=()
 
     if [ ! -f "$tarball" ]; then
         log_error "$(txt "源码包不存在" "Source archive does not exist"): $tarball"
         return 1
     fi
 
-    if [ -n "${BUILD_CFG[kernel_source]}" ] && { [ -d "${BUILD_CFG[kernel_source]}/common" ] || [ -f "${BUILD_CFG[kernel_source]}/Makefile" ]; }; then
-        return 0
-    fi
+    case "$tarball" in
+        *.tar.zst)
+            command -v zstd >/dev/null || {
+                log_error "$(txt "请先安装 zstd（菜单 3）" "Install zstd first (menu 3)")"
+                return 1
+            }
+            compression=(-I zstd) ;;
+        *.tar.gz) compression=(-z) ;;
+        *) log_error "$(txt "不支持的源码包格式" "Unsupported archive format"): $tarball"; return 1 ;;
+    esac
 
     log_step "$(txt "解压内核源码包" "Extract kernel source archive")"
-    local extracted_dir="$HOME/kernel-sources/$(basename "${tarball%.tar.gz}")"
-
-    if [ -d "$extracted_dir/common" ] || [ -f "$extracted_dir/Makefile" ]; then
-        log_info "$(txt "已存在有效源码目录" "Found existing valid source directory"): $extracted_dir"
-    else
-        if [ -d "$extracted_dir" ]; then
-            log_warn "$(txt "已存在的解压目录无效，将重新解压" "Existing extracted directory is invalid; re-extracting"): $extracted_dir"
-            local backup_dir="${extracted_dir}.invalid-$(date +%Y%m%d%H%M%S)-$$"
-            mv "$extracted_dir" "$backup_dir"
-            log_warn "$(txt "旧目录已保留为" "Old directory kept as"): $backup_dir"
-        fi
-        mkdir -p "$extracted_dir"
-        if ! tar -xzf "$tarball" -C "$extracted_dir" --strip-components=1; then
-            log_error "$(txt "源码包解压失败" "Failed to extract source archive"): $tarball"
-            return 1
-        fi
-        # 删除压缩包自带的 Bazel 缓存（含其他机器的硬编码路径）
-        rm -rf "$extracted_dir/out" 2>/dev/null || true
-    fi
-
-    if [ -d "$extracted_dir/common" ] || [ -f "$extracted_dir/Makefile" ]; then
-        BUILD_CFG[kernel_source]="$extracted_dir"
-        log_info "$(txt "内核源码路径" "Kernel source path"): $extracted_dir"
-    else
-        BUILD_CFG[kernel_source]=""
-        log_error "$(txt "解压后未找到 common/ 或 Makefile，源码包可能不完整" "common/ or Makefile was not found after extraction; the source archive may be incomplete"): $extracted_dir"
+    if ! tar "${compression[@]}" -xf "$tarball" -C "$dest"; then
+        log_error "$(txt "源码包解压失败" "Failed to extract source archive"): $tarball"
         return 1
     fi
+
+    # 完整包从 ./common 开始，旧包多一层目录；不要盲目 strip-components。
+    if [ ! -d "$root/common" ] && [ ! -f "$root/Makefile" ]; then
+        local dirs=("$dest"/*/)
+        if [ "${#dirs[@]}" -eq 1 ]; then root="${dirs[0]%/}"; fi
+    fi
+    if [ -L "$root" ] || [ -L "$root/common" ] || { [ ! -d "$root/common" ] && [ ! -f "$root/Makefile" ]; }; then
+        log_error "$(txt "无法确定源码根目录" "Cannot identify the source root"): $tarball"
+        return 1
+    fi
+    rm -rf -- "$root/out" || return 1
+    BUILD_CFG[kernel_source]="$root"
+    log_info "$(txt "内核源码路径" "Kernel source path"): $root"
 }
+
+# 在解压目录被清理前保存本次日志、冲突和失败补丁。
+_build_session() (
+    local stage scratch="" run_dir="$1"
+    stage=$(mktemp -d "$run_dir/work.XXXXXXXX") || return 1
+    trap 'finish_build "$?" "$run_dir" "$stage" "$scratch"' EXIT
+    if [ -n "${BUILD_CFG[kernel_source_tarball]:-}" ]; then
+        mkdir -p "$HOME/kernel-sources" || return 1
+        scratch=$(mktemp -d "$HOME/kernel-sources/.gki-build.XXXXXXXX") || return 1
+        extract_kernel_source_tarball "$scratch" || return 1
+    fi
+    run_build "$stage"
+)
+
+build_configured_kernel() (
+    local output run_dir
+    output=$(build_output_dir) || return 1
+    mkdir -p "$output/logs" || return 1
+    BUILD_CFG[output_dir]="$output"
+    run_dir=$(mktemp -d "$output/logs/$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+    log_info "$(txt '构建日志' 'Build log'): $run_dir/build.log"
+    _build_session "$run_dir" 2>&1 | tee "$run_dir/build.log"
+)
 
 # ================================================================
 # 主菜单
@@ -883,7 +944,7 @@ main_menu() {
     while true; do
         echo ""
         echo -e "${CYAN}${BOLD}═══ $(txt "主菜单" "Main Menu") ═══${NC}"
-        echo -e "  ${RED}$(txt "米系6.12设备暂不可用，6.18请先小范围测试" "Xiaomi-family 6.12 devices are currently unsupported; test 6.18 carefully first")${NC}"
+        echo -e "  ${RED}$(txt "米系 6.12 启动兼容性待验证，6.18 请先小范围测试" "Xiaomi 6.12 boot compatibility is unverified; test 6.18 carefully first")${NC}"
         echo ""
         echo -e "  ${YELLOW}$(txt "建议按顺序配置一遍" "Recommended: configure each item in order")${NC}"
         echo ""
@@ -927,6 +988,7 @@ main_menu() {
         else
             echo ""
         fi
+        echo -e "  N) NTSync → ${GREEN}$(status_bool "${BUILD_CFG[droidspaces_ntsync]}")${NC}"
         echo -ne "  A) $(txt "其他功能配置 (实验性内容，不推荐使用)" "Additional features (experimental, not recommended)")"
         local enabled_features=()
         [ "${BUILD_CFG[use_zram]}" = "true" ] && enabled_features+=("ZRAM")
@@ -955,7 +1017,7 @@ main_menu() {
         echo "  ${YELLOW}Q) $(txt "退出" "Quit")${NC}"
         echo ""
 
-        read -r -p "$(echo -e "${YELLOW}$(txt "请选择" "Select") [0-9 / A / S / Q]:${NC} ")" choice
+        read -r -p "$(echo -e "${YELLOW}$(txt "请选择" "Select") [0-9 / N / A / S / Q]:${NC} ")" choice
 
         case "${choice,,}" in
             1) config_language ;;
@@ -964,12 +1026,13 @@ main_menu() {
                 setup_dependencies
                 setup_ccache
                 ;;
-            4) fetch_kernel_source ;;
-            5) config_kernel_from_source_package ;;
+            4) fetch_kernel_source || continue ;;
+            5) config_kernel_from_source_package || continue ;;
             6) config_kernel_source ;;
             7) config_kernel_version ;;
             8) config_kernelsu ;;
             9) config_droidspaces ;;
+            n) config_ntsync ;;
             a) config_features ;;
             0) config_optional ;;
             s)
@@ -979,16 +1042,12 @@ main_menu() {
                     continue
                 fi
 
-                extract_kernel_source_tarball || continue
-
                 show_config_summary
 
                 if confirm "$(txt "确认配置无误，开始编译?" "Confirm this configuration and start building?")" "y"; then
                     save_config
-                    local build_ret=0
-                    run_build || build_ret=$?
-                    _cleanup_extracted_source
-                    return $build_ret
+                    build_configured_kernel
+                    return $?
                 else
                     log_info "$(txt "返回主菜单" "Returning to main menu")"
                 fi
@@ -1009,18 +1068,6 @@ main_menu() {
     done
 }
 
-# 编译完成后清理解压的源码目录
-_cleanup_extracted_source() {
-    local tarball="${BUILD_CFG[kernel_source_tarball]:-}"
-    local extracted="${BUILD_CFG[kernel_source]}"
-    # 仅清理解压产生的子目录，防止误删项目根目录
-    if [ -n "$tarball" ] && [ -n "$extracted" ] && [ -d "$extracted" ] && [ "$extracted" != "$PROJECT_ROOT" ]; then
-        log_info "$(txt "清理解压的源码目录" "Cleaning extracted source directory"): $extracted"
-        rm -rf "$extracted"
-        BUILD_CFG[kernel_source]=""
-    fi
-}
-
 # ================================================================
 # 入口
 # ================================================================
@@ -1036,9 +1083,9 @@ case "${1:-}" in
         if load_config; then
             log_info "$(txt "使用保存的配置快速构建..." "Building with saved configuration...")"
             show_config_summary
-            extract_kernel_source_tarball || exit 1
-            run_build || true
-            _cleanup_extracted_source
+            if confirm "$(txt '是否继续编译?' 'Continue building?')" y; then
+                build_configured_kernel
+            fi
         else
             log_error "$(txt "未找到保存的配置，请先运行 ./build_kernel.sh 进行配置" "No saved config found; run ./build_kernel.sh first to configure")"
             exit 1
@@ -1058,6 +1105,7 @@ case "${1:-}" in
         config_kernel_version
         config_kernelsu
         config_droidspaces
+        if [ "${BUILD_CFG[droidspaces]}" = off ]; then config_ntsync; fi
         config_features
         config_optional
         show_config_summary

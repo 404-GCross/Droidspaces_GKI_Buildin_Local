@@ -95,7 +95,7 @@ setup_dependencies() {
 
     if [ -z "$distro" ]; then
         log_warn "$(txt "未知发行版，请手动安装以下依赖:" "Unknown distribution; please install these dependencies manually:")"
-        log_warn "  git curl make gcc g++ openssl-dev bison flex libelf-dev dwarves ccache python3 clang lld bc rsync cpio perl patch zip"
+        log_warn "  git curl make gcc g++ openssl-dev bison flex libelf-dev dwarves ccache python3 clang lld bc rsync cpio perl patch zip unzip tar gzip zstd"
         if confirm "$(txt "是否继续?" "Continue?")" "y"; then
             return 0
         else
@@ -104,6 +104,7 @@ setup_dependencies() {
     fi
 
     # --- 安装 ---
+    pkgs+=(tar gzip zstd unzip)
     log_info "$(txt "检测到发行版" "Detected distribution"): ${distro} ($install_cmd)"
 
     # 先检查哪些包尚未安装
