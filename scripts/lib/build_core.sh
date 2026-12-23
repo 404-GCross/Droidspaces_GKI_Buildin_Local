@@ -13,6 +13,7 @@ BUILD_CFG[os_patch_level]=""
 BUILD_CFG[revision]=""
 BUILD_CFG[ksu_variant]="None"
 BUILD_CFG[ksu_branch]="Stable(标准)"
+BUILD_CFG[manager_mode]=links
 BUILD_CFG[custom_version]=""
 BUILD_CFG[build_time]=""
 BUILD_CFG[use_zram]="false"
@@ -449,6 +450,6 @@ run_build() {
     if [ -n "$zip_name" ]; then ls -lh "$build_dir/$zip_name"; fi
     ls -lh "$build_dir/Image"
     if [ -n "$ksu_ver" ]; then
-        echo "$(txt '管理器下载' 'Manager download') ($ksu_variant $ksu_ver / $(ksu_branch_name "$ksu_branch")): https://github.com/$(ksu_repo "$ksu_variant")/actions/workflows/build-manager.yml"
+        handle_manager "$ksu_variant" "$ksu_ver" "$work_kernel/KernelSU" "$stage/manager" "$build_dir" || log_warn "$(txt '管理器下载失败' 'Manager download failed')"
     fi
 }

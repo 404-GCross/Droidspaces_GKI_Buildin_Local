@@ -15,6 +15,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT_DIR/scripts/lib/common.sh"
 source "$ROOT_DIR/scripts/lib/version.sh"
+source "$ROOT_DIR/scripts/lib/manager.sh"
 source "$ROOT_DIR/scripts/lib/setup_env.sh"
 source "$ROOT_DIR/scripts/lib/features.sh"
 source "$ROOT_DIR/scripts/lib/build_core.sh"
@@ -51,6 +52,7 @@ OS_PATCH_LEVEL="${BUILD_CFG[os_patch_level]}"
 REVISION="${BUILD_CFG[revision]}"
 KSU_VARIANT="${BUILD_CFG[ksu_variant]}"
 KSU_BRANCH="${BUILD_CFG[ksu_branch]}"
+MANAGER_MODE="${BUILD_CFG[manager_mode]}"
 CUSTOM_VERSION=$(printf '%q' "${BUILD_CFG[custom_version]}")
 BUILD_TIME=$(printf '%q' "${BUILD_CFG[build_time]}")
 USE_ZRAM="${BUILD_CFG[use_zram]}"
@@ -85,6 +87,7 @@ load_config() {
         BUILD_CFG[revision]="${REVISION:-}"
         BUILD_CFG[ksu_variant]="${KSU_VARIANT:-None}"
         BUILD_CFG[ksu_branch]="${KSU_BRANCH:-Stable(标准)}"
+        BUILD_CFG[manager_mode]="${MANAGER_MODE:-links}"
         BUILD_CFG[custom_version]="${CUSTOM_VERSION:-}"
         BUILD_CFG[build_time]="${BUILD_TIME:-}"
         BUILD_CFG[use_zram]="${USE_ZRAM:-false}"
@@ -135,6 +138,8 @@ normalize_build_config() {
     fi
     if [ "${BUILD_CFG[ksu_variant]}" = ReSukiSU ]; then BUILD_CFG[ksu_variant]=BakaSU; fi
     case "${BUILD_CFG[ksu_variant]}" in SukiSU|SukiSU-Ultra) BUILD_CFG[ksu_variant]=SukiSU-Nova ;; esac
+    case "${BUILD_CFG[manager_mode]}" in match|latest|links) ;; *) BUILD_CFG[manager_mode]=links ;; esac
+    if [ "${BUILD_CFG[ksu_variant]}" = None ]; then BUILD_CFG[manager_mode]=links; fi
     if [[ ${BUILD_CFG[use_kpm]} != disabled* ]] && ! kpm_available; then
         log_warn "$(txt '所选内核未声明 KPM，已关闭旧配置中的 KPM' 'KPM is not supported by the selected source; disabling saved option')"
         BUILD_CFG[use_kpm]=disabled
@@ -564,6 +569,7 @@ config_kernelsu() {
     # None = 纯 GKI，不需要选择分支
     if [ "${BUILD_CFG[ksu_variant]}" = "None" ]; then
         BUILD_CFG[ksu_branch]="-"
+        BUILD_CFG[manager_mode]=links
         BUILD_CFG[use_kpm]="disabled"
         log_info "KernelSU: $(txt "无 (纯GKI内核)" "None (pure GKI)")"
         return 0
@@ -578,6 +584,7 @@ config_kernelsu() {
     esac
 
     normalize_build_config
+    config_manager || return 1
     log_info "KernelSU: ${BUILD_CFG[ksu_variant]} / $(display_ksu_branch "${BUILD_CFG[ksu_branch]}")"
 }
 
@@ -743,6 +750,7 @@ show_config_summary() {
     else
         echo -e "  ${BOLD}$(txt "KSU变体" "KSU variant")${NC}       ${GREEN}${BUILD_CFG[ksu_variant]}${NC}"
         echo -e "  ${BOLD}$(txt "KSU分支" "KSU branch")${NC}       ${GREEN}$(display_ksu_branch "${BUILD_CFG[ksu_branch]}")${NC}"
+        echo -e "  ${BOLD}$(txt '管理器' 'Manager')${NC}       $(manager_mode_label "${BUILD_CFG[manager_mode]}")"
     fi
     echo ""
     echo -e "  ${BOLD}$(txt "功能开关:" "Feature switches:")${NC}"
